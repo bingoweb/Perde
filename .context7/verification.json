@@ -1,15 +1,12 @@
 {
   "schemaVersion": 1,
-  "verifiedAtUtc": "2026-12-29T18:39:20Z",
-  "scope": "F0: windows-sys 0.101.0 Shell_NotifyIconW and NOTIFYICONDATAW for the tray icon, WNDCLASSW/WNDPROC for the window class",
+  "verifiedAtUtc": "2026-12-29T20:16:15Z",
+  "scope": "1.2: axum 0.8.9 WebSocketUpgrade on_upgrade with Message::Binary frames and socket.recv/send in the relay",
   "libraries": [
     {
-      "libraryId": "/microsoft/windows-rs",
-      "verified": "2026-12-29 F0: Shell_NotifyIconW takes NOTIFYICONDATAW with cbSize, hWnd, uID, uFlags, uCallbackMessage, hIcon and szTip[128]; WNDCLASSW carries lpfnWndProc WNDPROC and lpszClassName PCWSTR for CreateWindowExW (query: \"windows-rs 0.101.0 Shell_NotifyIconW NOTIFYICONDATAW dwCallbackMessage and CreateWindowExW WNDCLASSW wndproc for a Win32 tray icon window in Rust\")"
+      "libraryId": "/tokio-rs/axum",
+      "verified": "2026-12-29 1.2: WebSocketUpgrade::on_upgrade passes a WebSocket whose recv yields Message::Binary(Bytes) and send takes Message::Binary(Bytes); Text, Ping, Pong, Close variants exist (query: \"axum 0.8.9 WebSocketUpgrade on_upgrade with WebSocket split sink stream and Message::Binary using axum::extract::ws\")"
     }
   ],
-  "vendorSources": [
-    "https://microsoft.github.io/windows-docs-rs/"
-  ]
+  "vendorSources": []
 }
-

@@ -1,0 +1,323 @@
+//! Integration tests for the relay: health, handshake, streams and DNS.
+
+use futures_util::{SinkExt, StreamExt};
+use perde_core::frame::{Frame, FrameKind, open_payload};
+use perde_relay::{AppState, RelayConfig, auth, router};
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+
+async fn start_relay(
+    token: &str,
+    allowed_ports: Vec<u16>,
+    allow_private: bool,
+    dns: SocketAddr,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = RelayConfig {
+        token: token.to_owned(),
+        allowed_ports,
+        dns_upstream: dns,
+        allow_private_targets: allow_private,
+    };
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router(AppState::new(config))).await;
+    });
+    addr
+}
+
+async fn connect(addr: SocketAddr) -> WebSocketStream<TcpStream> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let url = format!("ws://{addr}/tunnel");
+    let (ws, _) = tokio_tungstenite::client_async(url, tcp).await.unwrap();
+    ws
+}
+
+async fn send(ws: &mut WebSocketStream<TcpStream>, frame: &Frame) {
+    let bytes = frame.encode().unwrap();
+    ws.send(Message::Binary(bytes.into())).await.unwrap();
+}
+
+async fn recv(ws: &mut WebSocketStream<TcpStream>) -> Frame {
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("frame timeout")
+            .expect("stream ended")
+            .expect("websocket error");
+        if let Message::Binary(bytes) = msg {
+            return Frame::decode(&bytes).expect("relay frame");
+        }
+    }
+}
+
+async fn authenticated(addr: SocketAddr, token: &str) -> WebSocketStream<TcpStream> {
+    let mut ws = connect(addr).await;
+    let challenge = recv(&mut ws).await;
+    assert_eq!(challenge.kind, FrameKind::Challenge);
+    assert_eq!(challenge.stream_id, 0);
+    assert_eq!(challenge.payload.len(), auth::NONCE_LEN);
+    let proof = auth::proof(token, &challenge.payload);
+    send(&mut ws, &Frame::new(FrameKind::Auth, 0, proof)).await;
+    let ok = recv(&mut ws).await;
+    assert_eq!(ok.kind, FrameKind::AuthOk);
+    ws
+}
+
+async fn echo_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            if stream.write_all(&buf[..read]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn healthz_returns_version_and_protocol() {
+    let addr = start_relay("tok", vec![443], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("\"ok\":true"), "{response}");
+    assert!(response.contains("\"version\":\"0.1.0\""), "{response}");
+    assert!(response.contains("\"protocol\":1"), "{response}");
+}
+
+#[tokio::test]
+async fn unknown_path_is_not_found() {
+    let addr = start_relay("tok", vec![443], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /nope HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+}
+
+#[tokio::test]
+async fn wrong_token_gets_auth_fail_and_close() {
+    let addr = start_relay(
+        "right-token",
+        vec![443],
+        false,
+        "127.0.0.1:1".parse().unwrap(),
+    )
+    .await;
+    let mut ws = connect(addr).await;
+    let challenge = recv(&mut ws).await;
+    assert_eq!(challenge.kind, FrameKind::Challenge);
+    let wrong = auth::proof("wrong-token", &challenge.payload);
+    send(&mut ws, &Frame::new(FrameKind::Auth, 0, wrong)).await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply.kind, FrameKind::AuthFail);
+    let next = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("close timeout");
+    assert!(matches!(next, None | Some(Ok(Message::Close(_)))));
+}
+
+#[tokio::test]
+async fn raw_token_is_not_accepted_as_proof() {
+    let addr = start_relay(
+        "right-token",
+        vec![443],
+        false,
+        "127.0.0.1:1".parse().unwrap(),
+    )
+    .await;
+    let mut ws = connect(addr).await;
+    let _challenge = recv(&mut ws).await;
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Auth, 0, b"right-token".to_vec()),
+    )
+    .await;
+    assert_eq!(recv(&mut ws).await.kind, FrameKind::AuthFail);
+}
+
+#[tokio::test]
+async fn malformed_frame_closes_the_connection() {
+    let addr = start_relay("tok", vec![443], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = connect(addr).await;
+    let challenge = recv(&mut ws).await;
+    let proof = auth::proof("tok", &challenge.payload);
+    send(&mut ws, &Frame::new(FrameKind::Auth, 0, proof)).await;
+    assert_eq!(recv(&mut ws).await.kind, FrameKind::AuthOk);
+    ws.send(Message::Binary(vec![0xFF; 4].into()))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("close timeout");
+    assert!(matches!(next, None | Some(Ok(Message::Close(_)) | Err(_))));
+}
+
+#[tokio::test]
+async fn streams_relay_data_concurrently_and_close() {
+    let echo_port = echo_server().await;
+    let addr = start_relay("tok", vec![echo_port], true, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = authenticated(addr, "tok").await;
+
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Open, 1, open_payload("127.0.0.1", echo_port)),
+    )
+    .await;
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Open, 2, open_payload("127.0.0.1", echo_port)),
+    )
+    .await;
+    let mut opened = [recv(&mut ws).await, recv(&mut ws).await];
+    opened.sort_by_key(|f| f.stream_id);
+    assert_eq!(opened[0].kind, FrameKind::OpenOk);
+    assert_eq!(opened[1].kind, FrameKind::OpenOk);
+    assert_eq!(opened[0].stream_id, 1);
+    assert_eq!(opened[1].stream_id, 2);
+
+    send(&mut ws, &Frame::new(FrameKind::Data, 1, b"bir".to_vec())).await;
+    send(&mut ws, &Frame::new(FrameKind::Data, 2, b"iki".to_vec())).await;
+    let mut received = [recv(&mut ws).await, recv(&mut ws).await];
+    received.sort_by_key(|f| f.stream_id);
+    assert_eq!(received[0].kind, FrameKind::Data);
+    assert_eq!(received[0].payload, b"bir");
+    assert_eq!(received[1].payload, b"iki");
+
+    send(&mut ws, &Frame::new(FrameKind::Close, 1, Vec::new())).await;
+    let mut closed = Vec::new();
+    while closed.is_empty() {
+        let frame = recv(&mut ws).await;
+        if frame.kind == FrameKind::Close {
+            closed.push(frame.stream_id);
+        }
+    }
+    assert_eq!(closed, vec![1]);
+    send(&mut ws, &Frame::new(FrameKind::Close, 2, Vec::new())).await;
+}
+
+#[tokio::test]
+async fn disallowed_port_is_refused() {
+    let addr = start_relay("tok", vec![80, 443], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = authenticated(addr, "tok").await;
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Open, 1, open_payload("example.com", 22)),
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply.stream_id, 1);
+    assert_eq!(reply.kind, FrameKind::OpenError);
+    assert_eq!(reply.payload, b"port not allowed");
+}
+
+#[tokio::test]
+async fn private_and_loopback_targets_are_refused() {
+    let addr = start_relay("tok", vec![80, 443], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = authenticated(addr, "tok").await;
+    for (id, host) in [
+        (1u32, "127.0.0.1"),
+        (2, "10.0.0.5"),
+        (3, "192.168.1.1"),
+        (4, "169.254.169.254"),
+        (5, "::1"),
+    ] {
+        send(
+            &mut ws,
+            &Frame::new(FrameKind::Open, id, open_payload(host, 80)),
+        )
+        .await;
+        let reply = recv(&mut ws).await;
+        assert_eq!(reply.stream_id, id);
+        assert_eq!(reply.kind, FrameKind::OpenError, "host {host}");
+        assert_eq!(reply.payload, b"address not allowed", "host {host}");
+    }
+}
+
+#[tokio::test]
+async fn bad_open_payload_and_stream_zero_are_refused() {
+    let addr = start_relay("tok", vec![80], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = authenticated(addr, "tok").await;
+    send(&mut ws, &Frame::new(FrameKind::Open, 1, vec![0x00])).await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply.kind, FrameKind::OpenError);
+    assert_eq!(reply.payload, b"bad open payload");
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Open, 0, open_payload("example.com", 80)),
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply.kind, FrameKind::OpenError);
+    assert_eq!(reply.payload, b"stream id 0");
+}
+
+#[tokio::test]
+async fn dns_query_reaches_upstream_and_answer_returns() {
+    let stub = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = stub.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((read, peer)) = stub.recv_from(&mut buf).await {
+            let mut reply = b"answer:".to_vec();
+            reply.extend_from_slice(&buf[..read]);
+            let _ = stub.send_to(&reply, peer).await;
+        }
+    });
+    let addr = start_relay("tok", vec![80], false, upstream).await;
+    let mut ws = authenticated(addr, "tok").await;
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::DnsQuery, 9, b"query".to_vec()),
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply.kind, FrameKind::DnsResponse);
+    assert_eq!(reply.stream_id, 9);
+    assert_eq!(reply.payload, b"answer:query");
+}
+
+#[tokio::test]
+async fn dns_failure_returns_empty_payload() {
+    let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = dead.local_addr().unwrap();
+    drop(dead);
+    let addr = start_relay("tok", vec![80], false, upstream).await;
+    let mut ws = authenticated(addr, "tok").await;
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::DnsQuery, 3, b"query".to_vec()),
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply.kind, FrameKind::DnsResponse);
+    assert_eq!(reply.payload.len(), 0);
+}

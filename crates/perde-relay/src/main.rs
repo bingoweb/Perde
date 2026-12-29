@@ -1,11 +1,32 @@
 //! Perde relay binary.
 
-use perde_relay::{DEFAULT_BIND, RelayState, router};
+use perde_relay::{AppState, DEFAULT_BIND, RelayConfig, router};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    let config = match RelayConfig::from_env() {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("perde-relay: {message}");
+            std::process::exit(1);
+        }
+    };
     let bind = std::env::var("PERDE_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned());
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    axum::serve(listener, router(RelayState::new())).await?;
-    Ok(())
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("perde-relay: cannot bind {bind}: {err}");
+            std::process::exit(1);
+        }
+    };
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    if let Err(err) = axum::serve(listener, router(AppState::new(config)))
+        .with_graceful_shutdown(shutdown)
+        .await
+    {
+        eprintln!("perde-relay: server error: {err}");
+        std::process::exit(1);
+    }
 }

@@ -31,7 +31,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 - [x] [C] F0 — Claude: project foundation (gate and CI with `modern-tara`, agent kit, base look, running empty app)
 - [x] 1.1 — Çekirdek tünel çerçevesi (perde-core)
-- [ ] 1.2 — VPS relay (perde-relay)
+- [x] 1.2 — VPS relay (perde-relay)
 - [ ] 1.3 — İstemci tünel çekirdeği
 - [ ] 1.4 — Windows web ve DNS yakalama
 - [ ] 1.5 — Tepsi, pencere ve ayarlar
@@ -54,6 +54,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-29 — Claude, 1.2: `perde-relay` with `GET /healthz` (version+protocol), `GET /tunnel` WebSocket handshake (32-byte challenge, HMAC-SHA256 proof of the token file, constant-time verify, `AuthOk`/`AuthFail`), multiplexed TCP streams limited to `PERDE_ALLOWED_PORTS` and public addresses only (loopback/private/link-local/CGNAT/multicast/IPv4-mapped refused), rate-free DNS forwarding with 5 s timeout, graceful Ctrl+C. Deps pinned: tokio 1.55.1, axum 0.8.9, hmac 0.13.0, sha2 0.11.3, rand 0.10.5; dev: tokio-tungstenite 0.30.0, futures-util 0.3.34. `PERDE_ALLOW_PRIVATE_TARGETS=1` exists only for the local echo test (default off). Context7: `/tokio-rs/axum` query recorded in `.context7/verification.json`; hmac/sha2/rand/tokio rows added to the map. Gate: Hepsi geçti. (30 tests, modern-tara 0 findings). Self-review — usability: env-only config, clear English errors on bad config; Turkish: no user-visible text; correctness: 11 integration + 4 unit tests; security: token never sent, constant-time proof check, target address/port guards.
 - 2026-12-29 — Claude, 1.1: `perde-core` now carries the wire frame format (`FrameKind` 0x01–0x0C, 12-byte big-endian header, payload/padding limits 65 536/1 024, `Frame::encode`/`decode`, `open_payload`/`parse_open_payload`) with 15 tests. Gate: Hepsi geçti. (16 tests, modern-tara 0 findings). Self-review — usability: simple value API for both sides; Turkish: no user-visible text; correctness: round-trip and every rejection covered; security: strict length/kind/flag validation, no crypto here.
 - 2026-12-29 — Claude, F0 CI follow-up: ci.yml installs the modern-tara v0.12.0 Linux CLI so the gate's own modern-gate step finds it on PATH; run 52591981919.
 - 2026-12-29 — Claude, F0 CI follow-up: modern-tara pinned to the v0.12.0 target commit ac1bae58 (the annotated tag object 1b0e547 was resolved differently by the action); run 52591350105.

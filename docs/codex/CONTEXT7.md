@@ -4,8 +4,12 @@ Maintained by Claude (CONTEXT7 PROTOCOL in AGENTS.md). Every id below was checke
 
 | Area | Pinned | Context7 id | Official (vendorSources) |
 |---|---|---|---|
+| WebSocket server (relay) | `axum` 0.8.9 | `/tokio-rs/axum` | https://docs.rs/axum/0.8.9/axum/extract/ws/index.html |
+| HMAC proof (relay) | `hmac` 0.13.0, `sha2` 0.11.3 | not indexed under the tried id `/rustcrypto/mac`; use the vendor docs | https://docs.rs/hmac/0.13.0/hmac/ |
+| Random nonces | `rand` 0.10.5 | not looked up yet | https://docs.rs/rand/0.10.5/rand/ |
+| Async runtime | `tokio` 1.55.1 | not looked up yet | https://docs.rs/tokio/1.55.1/tokio/ |
 | Win32 API (`windows-sys`) | `windows-sys` 0.101.0 | `/microsoft/windows-rs` | https://microsoft.github.io/windows-docs-rs/ |
 | Rust standard library | `rustc` 1.100.1 | `/websites/doc_rust-lang_stable_std` | https://doc.rust-lang.org/std/ |
 | Context7 itself | only through `talvora_context7_docs {libraryId, query}`, which records every query | `/upstash/context7` | https://context7.com/docs |
 
-Cards 1.2–1.9 add the rows for their crates (axum, tokio, rustls, tokio-tungstenite, hmac, sha2, rand, windivert) before using them.
+Cards 1.3–1.9 add the rows for their crates (rustls, tokio-rustls, tokio-tungstenite, webpki-roots, windivert) before using them.
