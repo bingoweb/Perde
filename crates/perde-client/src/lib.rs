@@ -1,6 +1,8 @@
 //! Perde Windows client library.
 
+pub mod auth;
 pub mod text;
+pub mod tunnel;
 
 /// Client-area width of the main window in logical pixels (docs/DESIGN.md).
 pub const WINDOW_WIDTH: i32 = 380;

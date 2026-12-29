@@ -7,6 +7,8 @@ $OutputEncoding = [Text.UTF8Encoding]::new($false)
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
 
+# aws-lc-sys must build with the MSVC toolchain: a `CC` pointing at mingw gcc breaks the link on Windows.
+$env:CC = $null
 Write-Host '== cargo fmt --check'
 cargo fmt --all -- --check
 if ($LASTEXITCODE -ne 0) { Write-Host "cargo fmt --check: failed (exit $LASTEXITCODE)"; exit $LASTEXITCODE }

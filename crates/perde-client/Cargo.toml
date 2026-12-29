@@ -1,13 +1,22 @@
 [package]
 name = "perde-client"
 version.workspace = true
-rust-version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Perde Windows client"
 
 [dependencies]
 perde-core.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-rustls.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+tokio-tungstenite.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rand.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = [
@@ -18,4 +27,3 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
