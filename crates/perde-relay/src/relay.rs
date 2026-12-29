@@ -51,7 +51,7 @@ pub async fn resolve_target(host: &str, port: u16) -> Result<Vec<IpAddr>, String
 }
 
 /// Send one DNS query to the upstream resolver and return the raw answer packet.
-pub async fn resolve_dns(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
+pub async fn resolve_dns(query: &[u8], upstream: SocketAddr, timeout: Duration) -> Option<Vec<u8>> {
     let bind = if upstream.is_ipv6() {
         "[::]:0"
     } else {
@@ -60,7 +60,7 @@ pub async fn resolve_dns(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> 
     let socket = UdpSocket::bind(bind).await.ok()?;
     socket.send_to(query, upstream).await.ok()?;
     let mut buf = [0u8; 4096];
-    match tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await {
+    match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
         Ok(Ok((read, _))) => Some(buf[..read].to_vec()),
         _ => None,
     }

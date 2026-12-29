@@ -23,6 +23,7 @@ async fn start_relay(
         allowed_ports,
         dns_upstream: dns,
         allow_private_targets: allow_private,
+        dns_timeout: Duration::from_millis(300),
     };
     tokio::spawn(async move {
         let _ = axum::serve(listener, router(AppState::new(config))).await;

@@ -32,6 +32,7 @@ pub struct RelayConfig {
     pub allowed_ports: Vec<u16>,
     pub dns_upstream: SocketAddr,
     pub allow_private_targets: bool,
+    pub dns_timeout: Duration,
 }
 
 impl RelayConfig {
@@ -73,6 +74,7 @@ impl RelayConfig {
             allowed_ports,
             dns_upstream,
             allow_private_targets,
+            dns_timeout: Duration::from_secs(5),
         })
     }
 }
@@ -195,9 +197,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     FrameKind::DnsQuery => {
                         let out = out_tx.clone();
                         let upstream = state.config.dns_upstream;
+                        let dns_timeout = state.config.dns_timeout;
                         let stream_id = frame.stream_id;
                         tokio::spawn(async move {
-                            let answer = relay::resolve_dns(&frame.payload, upstream)
+                            let answer = relay::resolve_dns(&frame.payload, upstream, dns_timeout)
                                 .await
                                 .unwrap_or_default();
                             send_encoded(&out, FrameKind::DnsResponse, stream_id, answer);
