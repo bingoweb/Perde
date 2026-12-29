@@ -4,6 +4,7 @@ Maintained by Claude (CONTEXT7 PROTOCOL in AGENTS.md). Every id below was checke
 
 | Area | Pinned | Context7 id | Official (vendorSources) |
 |---|---|---|---|
+| Windows packet capture | `windivert` 0.6.0 (vendored WinDivert 2.2.2) | **not in Context7** (tried `/rust-windivert/windivert` → 404); vendor docs only | https://docs.rs/windivert/0.6.0/windivert/ — https://docs.rs/windivert-sys/0.10.0/windivert_sys/ |
 | WebSocket server (relay) | `axum` 0.8.9 | `/tokio-rs/axum` | https://docs.rs/axum/0.8.9/axum/extract/ws/index.html |
 | TLS client | `rustls` 0.23.49, `tokio-rustls` 0.26.6 | `/rustls/rustls` | https://docs.rs/rustls/0.23.49/rustls/ |
 | WebSocket client | `tokio-tungstenite` 0.30.0 | not looked up yet | https://docs.rs/tokio-tungstenite/0.30.0/tokio_tungstenite/ |

@@ -1,6 +1,8 @@
 //! Perde Windows client library.
 
 pub mod auth;
+pub mod bridge;
+pub mod capture;
 pub mod text;
 pub mod tunnel;
 

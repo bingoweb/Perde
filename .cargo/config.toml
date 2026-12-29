@@ -1,0 +1,3 @@
+[env]
+WINDIVERT_PATH = { value = "crates/perde-client/resources/windivert", relative = true }
+
