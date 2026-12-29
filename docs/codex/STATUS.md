@@ -54,5 +54,6 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-29 — Claude, F0 CI follow-up: modern-tara pinned to the v0.12.0 target commit ac1bae58 (the annotated tag object 1b0e547 was resolved differently by the action); run 52591350105.
 - 2026-12-29 — Claude, F0: workspace (perde-core constants; perde-client Win32 tray + dark window skeleton with text.rs; perde-relay /healthz), scripts/kapi.ps1 full gate (fmt, clippy -D warnings, test, modern-gate) with -Hizli, CI (.github/workflows/ci.yml and modern.yml on Rust 1.100.1), CONTEXT7 map (windows-sys 0.101.0 row), .context7/verification.json. Gate: Hepsi geçti. (4 tests, modern-tara 0 findings). Self-review — usability: shell window opens with status and Bağlan button; Turkish: strings from DESIGN.md; correctness: layout and constants tests; security: no secrets, windows-sys only under cfg(windows).
 - 2026-12-29 — Claude, project bootstrap: repository, rule files, product and design documents and the first card queue created. F0 is Claude's; the agent takes the first `[ ]` card after it is ticked.
