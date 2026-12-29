@@ -4,5 +4,8 @@ Maintained by Claude (CONTEXT7 PROTOCOL in AGENTS.md). Every id below was checke
 
 | Area | Pinned | Context7 id | Official (vendorSources) |
 |---|---|---|---|
-| <example: web framework> | `<package>` <version> | `/<org>/<project>`; newest indexed version `/<org>/<project>/v<x.y.z>` — **gap** (<x.y.z>: release notes) | <official documentation URL> |
+| Win32 API (`windows-sys`) | `windows-sys` 0.101.0 | `/microsoft/windows-rs` | https://microsoft.github.io/windows-docs-rs/ |
+| Rust standard library | `rustc` 1.100.1 | `/websites/doc_rust-lang_stable_std` | https://doc.rust-lang.org/std/ |
 | Context7 itself | only through `talvora_context7_docs {libraryId, query}`, which records every query | `/upstash/context7` | https://context7.com/docs |
+
+Cards 1.2–1.9 add the rows for their crates (axum, tokio, rustls, tokio-tungstenite, hmac, sha2, rand, windivert) before using them.

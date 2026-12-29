@@ -29,7 +29,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 > **Only open work lives in these documents.** At every audit Claude removes finished queue lines, Log entries older than the previous audit, answered findings, finished cards and decided proposals that no open card names. Git keeps all of it: `git show audit/<tag>^:<path>` is a file as it was before that audit's cleanup. The agent may tick a line `[x]` and leave it there.
 
-- [ ] [C] F0 — Claude: project foundation (gate and CI with `modern-tara`, agent kit, base look, running empty app)
+- [x] [C] F0 — Claude: project foundation (gate and CI with `modern-tara`, agent kit, base look, running empty app)
 - [ ] 1.1 — Çekirdek tünel çerçevesi (perde-core)
 - [ ] 1.2 — VPS relay (perde-relay)
 - [ ] 1.3 — İstemci tünel çekirdeği
@@ -54,4 +54,5 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-29 — Claude, F0: workspace (perde-core constants; perde-client Win32 tray + dark window skeleton with text.rs; perde-relay /healthz), scripts/kapi.ps1 full gate (fmt, clippy -D warnings, test, modern-gate) with -Hizli, CI (.github/workflows/ci.yml and modern.yml on Rust 1.100.1), CONTEXT7 map (windows-sys 0.101.0 row), .context7/verification.json. Gate: Hepsi geçti. (4 tests, modern-tara 0 findings). Self-review — usability: shell window opens with status and Bağlan button; Turkish: strings from DESIGN.md; correctness: layout and constants tests; security: no secrets, windows-sys only under cfg(windows).
 - 2026-12-29 — Claude, project bootstrap: repository, rule files, product and design documents and the first card queue created. F0 is Claude's; the agent takes the first `[ ]` card after it is ticked.

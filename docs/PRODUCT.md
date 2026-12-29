@@ -4,53 +4,62 @@
 
 ## 1. Amaç
 
-Taylan'ın evindeki MSI Windows 11 bilgisayarında çalışan Perde, internet sağlayıcısının derin paket incelemesiyle trafiği izlemesini ve engellemesini önler. Bilgisayardaki tüm uygulamaların web (TCP 80/443) ve DNS trafiği, VPS'te çalışan `perde-relay`e kurulan TLS 1.3 tünelinden geçer; ISS yalnızca VPS'e giden sıradan bir TLS bağlantısı görür. Tek kullanıcı içindir, tek tıkla bağlanır ve açılışta kendiliğinden devreye girer.
-
-Tek paragraf: ürün hangi sorunu çözer, kimin için, neden şimdi?
+Taylan'ın evindeki MSI Windows 11 bilgisayarında çalışan Perde, internet sağlayıcısının derin paket incelemesiyle (DPI) trafiği izlemesini önler. Bilgisayardaki tüm uygulamaların web (TCP 80/443) ve DNS trafiği, VPS'te çalışan `perde-relay`e kurulan TLS 1.3 tünelinden geçer; ISS yalnızca VPS'e giden sıradan bir TLS bağlantısı görür ve yalnızca gidilen sitenin üst verisi dışında bir şey öğrenemez. Ev ağı MEB ağı gibi değildir; hedef engel aşmak değil, ISS'nin içeriği görmemesi ve kullanıcı gizliliğidir. Tek kullanıcı içindir, tek tıkla bağlanır ve açılışta kendiliğinden devreye girer.
 
 ## 2. Kullanıcılar ve durumlar
 
 | Kullanıcı | Bağlam (nerede, hangi cihazda, ne kadar zamanı var) | Ulaşmak istediği sonuç |
 |---|---|---|
-| <kullanıcı türü> | <durum> | <sonuç> |
+| Taylan (tek kullanıcı) | Evdeki MSI Windows 11 masaüstünde; bilgisayar açılır açılmaz uygulama kendiliğinden bağlanır, gün içinde hiçbir ayar yapmaz | Tarayıcı ve tüm uygulamaların web trafiği ISS'nin göremeyeceği şekilde çıkar; ISS DPI'ı içeriği okuyamaz; bağlantı düşerse internet sızmadan kesilir |
 
-Her kullanıcı için tipik bir gün ya da senaryo yazılır; belirsiz "herkes" kullanıcı sayılmaz.
+Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa sürede bağlanır. Kullanıcı tarayıcıyı açar, siteye girer; ISS yalnızca VPS'e TLS bağlantısı görür. Tünel düşerse kill switch devreye girer, kullanıcı "Bağlan" düğmesine basar ya da uygulama kendisi yeniden bağlanır.
 
 ## 3. Başarı cümlesi
 
-> <Ürün başarılı olduğunda kullanıcı şunu yapabiliyor olacak: …>
-
-Tek cümle, ölçülebilir ya da gözle doğrulanabilir olmalıdır.
+> Taylan, MSI bilgisayarında tarayıcıyı açtığında IP'sinin VPS olduğunu ve paket yakalayıcının yalnızca `perde.taylansoylu.tech` adresine TLS gördüğünü, DPI'ın içeriği okuyamadığını doğrular.
 
 ## 4. Olmazsa olmazlar
 
-1. <Olmazsa ürünün anlamı kalmayan özellik ya da nitelik>
-2. <…>
-
-Her madde için kabul ölçütü ve ilgili kart numarası eklenir.
+1. **Sistem geneli web ve DNS tüneli:** tüm uygulamaların TCP 80/443 ve DNS (UDP/TCP 53) trafiği tünelden geçer; diğer trafik doğrudan çıkar. Kabul: kart 1.3, 1.4; kapı 1.
+2. **DPI'a karşı gizlilik:** dış bağlantı gerçek TLS 1.3'tür, ClientHello parçalanır, içerik kendi şifreli çerçevesiyle ve dolguyla taşınır. Kabul: kart 1.7; kapı 1.
+3. **VPS relay:** mevcut Hostinger VPS'te `perde-relay`; tünel ucu, hedef bağlantıları, DNS çözme. Kabul: kart 1.2, 1.8.
+4. **Açılışta otomatik bağlanma ve kill switch:** Windows açılınca bağlanır; tünel düşünce internet kesilir, sızıntı olmaz. Kabul: kart 1.6; kapı 1.
+5. **Sistem tepsisi + sade koyu pencere:** bağlan/kes, durum, ayarlar (sunucu adresi, token). Kabul: kart 1.5, tasarım `docs/DESIGN.md`.
+6. **Otomatik güncelleme:** GitHub Releases'ten imzalı sürümler. Kabul: kart 1.9.
 
 ## 5. Bilinçli olarak yapılmayacaklar
 
-- <Akla gelen ama bilerek dışarıda bırakılan özellik> — gerekçesi: <…>
-
-Bu liste kapsamın kaymasını önler; buradaki bir şey için kart yazılmaz, istenirse önce bu belge değişir.
+- Telefon, tahta veya başka cihaz istemcisi — tek kullanıcı, tek makine.
+- Tüm trafiği (oyun/UDP, diğer portlar) tünele almak — kullanıcı yalnız web + DNS istedi; diğer trafik doğrudan çıkar.
+- Birden fazla kullanıcı, hesap, üyelik ya da bulut senkronizasyonu — tek kullanıcı.
+- Yeni VPS veya yeni alan adı satın almak — mevcut Hostinger VPS ve `taylansoylu.tech` alt alan adı yeterli.
+- Genel amaçlı VPN ürünü ya da paylaşımlı çıkış — yalnız Taylan'ın kendi bilgisayarı ve kendi relay'i.
+- GUI çatısı, ikon kütüphanesi, animasyon kütüphanesi — Win32 yeterli, sade arayüz.
+- Reklam, telemetri, analitik — yok.
 
 ## 6. Veri ve gizlilik
 
-- Hangi veriler toplanır, nerede saklanır, ne kadar süre tutulur?
-- Kişisel veri var mı? Çocuklara ait veri var mı? (Varsa en aza indirme ilkesi ve yasal dayanak yazılır.)
-- Gizli anahtarlar, kimlik bilgileri ve kullanıcı verisi depoya girmez.
-- Üçüncü taraf hizmetlere giden veri: <hangi hizmet, hangi veri, neden>
+- Bilgisayarda yalnız yapılandırma saklanır: sunucu adresi ve tünel token'ı `%APPDATA%\Perde\config.json` içinde, yalnız kullanıcıya açık; geçici durum bellekten.
+- VPS'te trafik içeriği saklanmaz, log tutulmaz (yalnız servis başlangıç/hata logu sistem günlüğünde).
+- Hiçbir kişisel veri, çerez, geçmiş ya da öğrenci verisi toplanmaz; hiçbir veri üçüncü tarafa gönderilmez.
+- Gizli anahtarlar ve token'lar depoya girmez; örnek yapılandırma `*.example` adıyla yalnız yer tutucu içerir.
+- Üçüncü taraf hizmet: yalnızca Cloudflare (tünelin TLS ucu) ve mevcut Hostinger VPS.
 
 ## 7. Kısıtlar
 
-- Platformlar ve cihazlar: <…>
-- Başarım ve çevrimdışı çalışma: <…>
-- Bütçe, lisans ve bağımlılık sınırları: <…>
-- Erişilebilirlik ve dil: yalnızca doğru ve sade Türkçe; <ek gereksinimler>
+- Platform: Windows 11 Home Single Language, MSI PRO ADL-U Cubi 5, Wi-Fi 6E AX211; hedef ağ ev/ISS.
+- Başarım: web gezinmesinde belirgin yavaşlama olmaması; bağlantı 1 saniye içinde kurulur; çevrimdışıyken uygulama hata vermeden bekler.
+- Bütçe ve bağımlılık: yeni ücretli hizmet yok; Rust 1.100.1 + cargo; izinli crate'ler `AGENTS.md` §3'te.
+- Dil: yalnız doğru ve sade Türkçe; kullanıcı metinleri `crates/perde-client/src/text.rs` içinde.
+- Yönetici yetkisi gerekir (WinDivert sürücüsü, güvenlik duvarı kill switch'i); uygulama bunu kendisi ister.
 
 ## 8. Riskler ve varsayımlar
 
 | Madde | Tür (risk / varsayım) | Doğru çıkmazsa ne olur? | Nasıl sınanır? |
 |---|---|---|---|
-| <…> | <…> | <…> | <…> |
+| Cloudflare tüneli TLS 1.3'ü istemciyle doğrudan kurar | varsayım | İstemci bağlantı kuramaz; doğrudan VPS'e TLS 1.3 ile geçilir | Faz 1 saha testi |
+| WinDivert sürücüsü Windows 11 26300'te imzalı ve yüklenebilir | varsayım | Yakalama çalışmaz; WFP/TUN yedeği gerekir | Kart 1.4 testi, MSI'da çalıştırma |
+| Ev ISS'si TLS 1.3 bağlantısını engellemez ve parçalı ClientHello'yu geçirir | varsayım | Tünel kurulamaz; parçalama ayarı yumuşatılır | Kapı 1 saha testi |
+| Kill switch güvenlik duvarı kurallarıyla yönetici yetkisiyle yapılabilir | varsayım | Sızıntı olur; WinDivert ile içerik düzeyinde bloklama gerekir | Kart 1.6 testi |
+| VPS'te yeni servis diğer TahtaPilot/Classroom servislerini etkilemez | varsayım | Port/servis çakışması; ayrı port ve ayrı unit kullanılır | Kart 1.8'de `systemctl status` |
+| DNS tüneli gecikmeyi artırmaz | risk | Gezinme yavaşlar; önbellek eklenir | Kapı 1'de sayfa açılış süresi |

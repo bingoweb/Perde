@@ -1,7 +1,5 @@
 # Modern gate in CI: modern-tara scans the lines each push or pull request changes and fails
 # only on high-confidence modern findings, or when a touched stack cannot be scanned.
-# F0 adds the project's toolchain setup steps (setup-dotnet, setup-go, ...) before the scan and
-# picks the runner the stack builds on (C# and Rust scans build the project).
 name: modern
 
 on:
@@ -16,8 +14,14 @@ jobs:
   modern-tara:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      RUST_TOOLCHAIN: 1.100.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: bingoweb/modern-tara@v0.12.0
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: bingoweb/modern-tara@1b0e54759f8c4d16f29affee169bce6e66fffa66 # v0.12.0

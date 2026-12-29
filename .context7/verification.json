@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "verifiedAtUtc": "2026-12-29T18:39:20Z",
+  "scope": "F0: windows-sys 0.101.0 Shell_NotifyIconW and NOTIFYICONDATAW for the tray icon, WNDCLASSW/WNDPROC for the window class",
+  "libraries": [
+    {
+      "libraryId": "/microsoft/windows-rs",
+      "verified": "2026-12-29 F0: Shell_NotifyIconW takes NOTIFYICONDATAW with cbSize, hWnd, uID, uFlags, uCallbackMessage, hIcon and szTip[128]; WNDCLASSW carries lpfnWndProc WNDPROC and lpszClassName PCWSTR for CreateWindowExW (query: \"windows-rs 0.101.0 Shell_NotifyIconW NOTIFYICONDATAW dwCallbackMessage and CreateWindowExW WNDCLASSW wndproc for a Win32 tray icon window in Rust\")"
+    }
+  ],
+  "vendorSources": [
+    "https://microsoft.github.io/windows-docs-rs/"
+  ]
+}
+

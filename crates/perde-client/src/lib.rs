@@ -1,0 +1,39 @@
+//! Perde Windows client library.
+
+pub mod text;
+
+/// Client-area width of the main window in logical pixels (docs/DESIGN.md).
+pub const WINDOW_WIDTH: i32 = 380;
+/// Client-area height of the main window in logical pixels (docs/DESIGN.md).
+pub const WINDOW_HEIGHT: i32 = 230;
+/// Horizontal padding of the content.
+pub const MARGIN: i32 = 24;
+/// Height of the primary button.
+pub const BUTTON_HEIGHT: i32 = 40;
+
+#[cfg(windows)]
+mod win;
+
+/// Start the desktop application and block until it exits.
+#[cfg(windows)]
+pub fn run() {
+    win::run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_constants_follow_design() {
+        assert_eq!((WINDOW_WIDTH, WINDOW_HEIGHT), (380, 230));
+        assert_eq!(MARGIN, 24);
+        assert_eq!(BUTTON_HEIGHT, 40);
+        let width = WINDOW_WIDTH;
+        let height = WINDOW_HEIGHT;
+        let margin = MARGIN;
+        let button = BUTTON_HEIGHT;
+        assert!(width > 2 * margin);
+        assert!(height > button + 2 * margin);
+    }
+}
