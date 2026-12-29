@@ -1,0 +1,7 @@
+var/
+artifacts/
+node_modules/
+target/
+bin/
+obj/
+.env*

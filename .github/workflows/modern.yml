@@ -1,0 +1,23 @@
+# Modern gate in CI: modern-tara scans the lines each push or pull request changes and fails
+# only on high-confidence modern findings, or when a touched stack cannot be scanned.
+# F0 adds the project's toolchain setup steps (setup-dotnet, setup-go, ...) before the scan and
+# picks the runner the stack builds on (C# and Rust scans build the project).
+name: modern
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  modern-tara:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: bingoweb/modern-tara@v0.12.0
