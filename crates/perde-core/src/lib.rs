@@ -1,5 +1,7 @@
 //! Shared constants and tunnel framing for Perde.
 
+pub mod frame;
+
 /// Display name of the product.
 pub const APP_NAME: &str = "Perde";
 
@@ -11,6 +13,9 @@ pub const DEFAULT_SERVER_URL: &str = "wss://perde.taylansoylu.tech/tunnel";
 
 /// Maximum payload carried by one frame.
 pub const MAX_PAYLOAD: usize = 65_536;
+
+/// Maximum padding carried by one frame.
+pub const MAX_PADDING: usize = 1_024;
 
 #[cfg(test)]
 mod tests {
