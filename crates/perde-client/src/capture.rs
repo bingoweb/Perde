@@ -10,9 +10,22 @@ use std::sync::Arc;
 /// WinDivert filter for outbound web and DNS packets.
 pub const FILTER: &str = "outbound and ((tcp and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 53)) or (udp and udp.DstPort == 53))";
 
+/// Outbound filter that never captures the tunnel's own relay connection.
+#[must_use]
+pub fn outbound_filter(exclude_local_port: u16) -> String {
+    if exclude_local_port == 0 {
+        FILTER.to_owned()
+    } else {
+        // WinDivert rejects `not (...)` around a field comparison; `!=` works.
+        format!("{FILTER} and (tcp.SrcPort != {exclude_local_port})")
+    }
+}
+
 /// WinDivert filter for packets coming back to the rewritten connections.
+// WinDivert treats loopback packets (our local bridge replies) as outbound, so the
+// return filter also matches loopback traffic.
 pub const RETURN_FILTER: &str =
-    "inbound and ((tcp and tcp.SrcPort == 18080) or (udp and udp.SrcPort == 53))";
+    "(inbound or loopback) and ((tcp and tcp.SrcPort == 18080) or (udp and udp.SrcPort == 53))";
 
 /// What the capture loop should do with an outbound IPv4 packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +115,10 @@ pub fn handle_outbound_ipv4(packet: &mut [u8], bridge_port: u16) -> Option<Actio
         if dest_ip.is_loopback() {
             return None;
         }
-        packet[16..20].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+        // Rewrite to this machine's own local address: Windows delivers packets to its
+        // own IP locally, while packets to 127.0.0.1 with a LAN source are dropped.
+        let local_octets = [packet[12], packet[13], packet[14], packet[15]];
+        packet[16..20].copy_from_slice(&local_octets);
         packet[ihl + 2..ihl + 4].copy_from_slice(&bridge_port.to_be_bytes());
         refresh_ipv4_and_transport(packet, ihl, 6);
         return Some(Action::Tcp {
@@ -153,18 +169,20 @@ impl Capture {
     /// Start capturing; packets flow into the port map, the DNS channel and the injector.
     pub fn start(
         bridge_port: u16,
+        exclude_local_port: u16,
         ports: Arc<PortMap>,
         dns_tx: tokio::sync::mpsc::UnboundedSender<DnsRequest>,
         inject_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     ) -> Result<Self, String> {
         #[cfg(windows)]
         {
-            let inner = win::WinCapture::start(bridge_port, ports, dns_tx, inject_rx)?;
+            let inner =
+                win::WinCapture::start(bridge_port, exclude_local_port, ports, dns_tx, inject_rx)?;
             Ok(Self { inner })
         }
         #[cfg(not(windows))]
         {
-            let _ = (bridge_port, ports, dns_tx, inject_rx);
+            let _ = (bridge_port, exclude_local_port, ports, dns_tx, inject_rx);
             Err("capture is only available on Windows".to_owned())
         }
     }
@@ -178,7 +196,7 @@ impl Capture {
 
 #[cfg(windows)]
 mod win {
-    use super::{Action, FILTER, RETURN_FILTER, handle_outbound_ipv4, handle_return_ipv4};
+    use super::{Action, RETURN_FILTER, handle_outbound_ipv4, handle_return_ipv4};
     use crate::bridge::{DnsRequest, PortMap};
     use std::sync::Arc;
     use std::thread::JoinHandle;
@@ -204,28 +222,40 @@ mod win {
             Ok(Self(Box::into_raw(Box::new(handle))))
         }
 
-        fn recv(&self, buffer: &mut [u8]) -> Option<Vec<u8>> {
+        fn recv(&self, buffer: &mut [u8]) -> Option<(Vec<u8>, WinDivertAddress<NetworkLayer>)> {
             // SAFETY: the pointer comes from Box::into_raw and lives as long as the Arc.
             let packet = unsafe { (*self.0).recv(Some(buffer)).ok()? };
-            Some(packet.data.to_vec())
+            Some((packet.data.to_vec(), packet.address.clone()))
         }
 
-        fn send(&self, data: Vec<u8>, outbound: bool) {
+        /// Re-inject with the packet's own address: the interface index and direction
+        /// flags are required for Windows to deliver the packet to the right stack.
+        fn send(&self, data: Vec<u8>, address: &WinDivertAddress<NetworkLayer>) {
+            #[allow(unsafe_code)]
+            let mut packet = unsafe { WinDivertPacket::<NetworkLayer>::new(data) };
+            packet.address = address.clone();
+            let _ = unsafe { (*self.0).send(&packet) };
+        }
+
+        /// Inject a brand-new inbound packet (a DNS reply) on the outbound handle.
+        fn send_new_inbound(&self, data: Vec<u8>) {
             #[allow(unsafe_code)]
             let mut packet = unsafe { WinDivertPacket::<NetworkLayer>::new(data) };
             #[allow(unsafe_code)]
             let mut address = unsafe { WinDivertAddress::<NetworkLayer>::new() };
-            address.set_outbound(outbound);
+            address.set_outbound(false);
             packet.address = address;
-            // SAFETY: same handle, used only after it was opened.
             let _ = unsafe { (*self.0).send(&packet) };
         }
 
-        fn shutdown_and_close(&mut self) {
-            // SAFETY: unique access through &mut self in stop().
+        fn shutdown_and_close(&self) {
+            // SAFETY: the raw handle is valid for the lifetime of the SharedHandle;
+            // shutdown/close run while worker threads are blocked in recv, which is
+            // why the threads hold Arc clones and get_mut cannot be used.
             unsafe {
-                let _ = (*self.0).shutdown(WinDivertShutdownMode::Both);
-                let _ = (*self.0).close(CloseAction::Nothing);
+                let handle = &mut *self.0;
+                let _ = handle.shutdown(WinDivertShutdownMode::Both);
+                let _ = handle.close(CloseAction::Nothing);
             }
         }
     }
@@ -250,11 +280,13 @@ mod win {
     impl WinCapture {
         pub fn start(
             bridge_port: u16,
+            exclude_local_port: u16,
             ports: Arc<PortMap>,
             dns_tx: mpsc::UnboundedSender<DnsRequest>,
             mut inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
         ) -> Result<Self, String> {
-            let outbound = Arc::new(SharedHandle::new(FILTER)?);
+            let filter = super::outbound_filter(exclude_local_port);
+            let outbound = Arc::new(SharedHandle::new(&filter)?);
             let inbound = Arc::new(SharedHandle::new(RETURN_FILTER)?);
 
             let worker_out = Arc::clone(&outbound);
@@ -263,19 +295,19 @@ mod win {
                 .name("perde-capture-out".to_owned())
                 .spawn(move || {
                     let mut buffer = vec![0u8; 65_535];
-                    while let Some(mut data) = worker_out.recv(&mut buffer) {
+                    while let Some((mut data, address)) = worker_out.recv(&mut buffer) {
                         match handle_outbound_ipv4(&mut data, bridge_port) {
                             Some(Action::Tcp {
                                 source_port,
                                 target,
                             }) => {
                                 worker_ports.insert(source_port, target);
-                                worker_out.send(data, true);
+                                worker_out.send(data, &address);
                             }
                             Some(Action::Dns(request)) => {
                                 let _ = dns_tx.send(request);
                             }
-                            None => worker_out.send(data, true),
+                            None => worker_out.send(data, &address),
                         }
                     }
                 })
@@ -287,10 +319,12 @@ mod win {
                 .name("perde-capture-in".to_owned())
                 .spawn(move || {
                     let mut buffer = vec![0u8; 65_535];
-                    while let Some(mut data) = worker_in.recv(&mut buffer) {
-                        if handle_return_ipv4(&mut data, bridge_port, &worker_ports) {
-                            worker_in.send(data, false);
-                        }
+                    while let Some((mut data, address)) = worker_in.recv(&mut buffer) {
+                        // Unhandled packets (for example injected DNS replies) pass through unchanged.
+                        let _ = handle_return_ipv4(&mut data, bridge_port, &worker_ports);
+                        let mut inbound = address.clone();
+                        inbound.set_outbound(false);
+                        worker_in.send(data, &inbound);
                     }
                 })
                 .map_err(|err| format!("cannot start return thread: {err}"))?;
@@ -300,7 +334,7 @@ mod win {
                 .name("perde-inject".to_owned())
                 .spawn(move || {
                     while let Some(reply) = inject_rx.blocking_recv() {
-                        inject_out.send(reply, false);
+                        inject_out.send_new_inbound(reply);
                     }
                 })
                 .map_err(|err| format!("cannot start injector thread: {err}"))?;
@@ -315,12 +349,8 @@ mod win {
         }
 
         pub fn stop(&mut self) {
-            if let Some(outbound) = Arc::get_mut(&mut self.outbound) {
-                outbound.shutdown_and_close();
-            }
-            if let Some(inbound) = Arc::get_mut(&mut self.inbound) {
-                inbound.shutdown_and_close();
-            }
+            self.outbound.shutdown_and_close();
+            self.inbound.shutdown_and_close();
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
@@ -371,7 +401,7 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert_eq!(&packet[16..20], &[127, 0, 0, 1]);
+        assert_eq!(&packet[16..20], &[192, 168, 1, 50]);
         assert_eq!(u16::from_be_bytes([packet[22], packet[23]]), 18080);
         assert_eq!(checksum(&packet[..20]), 0);
         assert_eq!(transport_checksum(&packet, 20, 6), 0);
@@ -429,6 +459,15 @@ mod tests {
         assert_eq!(&reply[12..16], &[93, 184, 216, 34]);
         assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 443);
         assert_eq!(checksum(&reply[..20]), 0);
+    }
+
+    #[test]
+    fn outbound_filter_excludes_the_tunnel_port_only() {
+        assert_eq!(outbound_filter(0), super::FILTER);
+        let filter = outbound_filter(55555);
+        assert!(filter.contains("and (tcp.SrcPort != 55555)"));
+        assert!(filter.starts_with(super::FILTER));
+        assert!(!outbound_filter(0).contains("SrcPort"));
     }
 
     #[test]

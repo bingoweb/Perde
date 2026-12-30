@@ -248,7 +248,7 @@ impl App {
     fn start_traffic(&mut self, tunnel: Arc<Tunnel>) {
         self.stop_traffic();
         let std_listener =
-            match std::net::TcpListener::bind(("127.0.0.1", bridge::DEFAULT_BRIDGE_PORT)) {
+            match std::net::TcpListener::bind(("0.0.0.0", bridge::DEFAULT_BRIDGE_PORT)) {
                 Ok(listener) => listener,
                 Err(_) => return,
             };
@@ -263,6 +263,7 @@ impl App {
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel();
         let Ok(capture) = Capture::start(
             bridge::DEFAULT_BRIDGE_PORT,
+            tunnel.local_port(),
             Arc::clone(&ports),
             dns_tx.clone(),
             inject_rx,

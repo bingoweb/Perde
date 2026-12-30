@@ -8,9 +8,10 @@
 use crate::model::ConnectionState;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Block rule name and loopback allow rule name.
+/// Block rule name, loopback allow rule name and the program allow rule name.
 pub const RULE_BLOCK: &str = "Perde Kill Switch";
 pub const RULE_LOOPBACK: &str = "Perde Kill Switch Loopback";
+pub const RULE_PROGRAM: &str = "Perde Kill Switch Program";
 
 /// Executable used for firewall rule commands.
 pub const NETSH: &str = "netsh.exe";
@@ -57,6 +58,23 @@ pub fn loopback_args() -> Vec<String> {
     ]
 }
 
+/// Arguments that allow the Perde executable itself outbound, so the tunnel can
+/// connect while every other application is blocked.
+pub fn program_args(exe: &std::path::Path) -> Vec<String> {
+    vec![
+        "advfirewall".to_owned(),
+        "firewall".to_owned(),
+        "add".to_owned(),
+        "rule".to_owned(),
+        format!("name={RULE_PROGRAM}"),
+        "dir=out".to_owned(),
+        "action=allow".to_owned(),
+        "profile=any".to_owned(),
+        "enable=yes".to_owned(),
+        format!("program={}", exe.display()),
+    ]
+}
+
 /// Arguments that delete the block rule.
 pub fn delete_block_args() -> Vec<String> {
     vec![
@@ -65,6 +83,17 @@ pub fn delete_block_args() -> Vec<String> {
         "delete".to_owned(),
         "rule".to_owned(),
         format!("name={RULE_BLOCK}"),
+    ]
+}
+
+/// Arguments that delete the program allow rule.
+pub fn delete_program_args() -> Vec<String> {
+    vec![
+        "advfirewall".to_owned(),
+        "firewall".to_owned(),
+        "delete".to_owned(),
+        "rule".to_owned(),
+        format!("name={RULE_PROGRAM}"),
     ]
 }
 
@@ -102,11 +131,17 @@ fn run_hidden(args: &[String]) -> Result<bool, String> {
 }
 
 fn add_rules() -> Result<(), String> {
-    // The allow rule is added first so loopback stays reachable under the block.
+    // Allow rules are added first so loopback and Perde itself stay reachable under the block.
     if !run_hidden(&loopback_args())? {
         return Err("loopback rule failed".to_owned());
     }
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    if !run_hidden(&program_args(&exe))? {
+        let _ = run_hidden(&delete_loopback_args());
+        return Err("program rule failed".to_owned());
+    }
     if !run_hidden(&block_args())? {
+        let _ = run_hidden(&delete_program_args());
         let _ = run_hidden(&delete_loopback_args());
         return Err("block rule failed".to_owned());
     }
@@ -116,7 +151,8 @@ fn add_rules() -> Result<(), String> {
 fn delete_rules() -> Result<(), String> {
     let first = run_hidden(&delete_block_args())?;
     let second = run_hidden(&delete_loopback_args())?;
-    if !first && !second {
+    let third = run_hidden(&delete_program_args())?;
+    if !first && !second && !third {
         return Err("no rule removed".to_owned());
     }
     Ok(())
@@ -202,6 +238,7 @@ pub fn remove_all() {
     }
     let _ = run_hidden(&delete_block_args());
     let _ = run_hidden(&delete_loopback_args());
+    let _ = run_hidden(&delete_program_args());
 }
 
 #[cfg(test)]
@@ -242,6 +279,17 @@ mod tests {
             delete_block_args().last().unwrap(),
             "name=Perde Kill Switch"
         );
+        assert_eq!(
+            delete_program_args().last().unwrap(),
+            "name=Perde Kill Switch Program"
+        );
+        let args = program_args(std::path::Path::new(
+            "C:\\Program Files\\Perde\\perde-client.exe",
+        ));
+        assert!(args.contains(&"action=allow".to_owned()));
+        assert!(args.contains(&"dir=out".to_owned()));
+        assert!(args.contains(&"program=C:\\Program Files\\Perde\\perde-client.exe".to_owned()));
+        assert_eq!(RULE_PROGRAM, "Perde Kill Switch Program");
         assert_eq!(
             delete_loopback_args().last().unwrap(),
             "name=Perde Kill Switch Loopback"

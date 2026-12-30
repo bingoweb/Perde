@@ -193,6 +193,7 @@ pub struct Tunnel {
     closed: Arc<AtomicBool>,
     endpoint: String,
     tls: TlsInfo,
+    local_port: u16,
 }
 
 impl Tunnel {
@@ -202,6 +203,7 @@ impl Tunnel {
         let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
             .await
             .map_err(|_| TunnelError::Timeout("connect"))??;
+        let local_port = tcp.local_addr().map_or(0, |addr| addr.port());
         let _ = tcp.set_nodelay(true);
         if uses_tls {
             let config = build_tls_config()?;
@@ -237,14 +239,14 @@ impl Tunnel {
                 .await
                 .map_err(|_| TunnelError::Timeout("handshake"))?
                 .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-            finish(ws, token, url, tls).await
+            finish(ws, token, url, tls, local_port).await
         } else {
             let request = format!("ws://{host}:{port}{path}");
             let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, client_async(request, tcp))
                 .await
                 .map_err(|_| TunnelError::Timeout("handshake"))?
                 .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-            finish(ws, token, url, TlsInfo::default()).await
+            finish(ws, token, url, TlsInfo::default(), local_port).await
         }
     }
 
@@ -261,6 +263,13 @@ impl Tunnel {
     #[must_use]
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// Local TCP port of the tunnel's own relay connection. Capture must exclude it,
+    /// otherwise the tunnel would try to carry itself.
+    #[must_use]
+    pub fn local_port(&self) -> u16 {
+        self.local_port
     }
 
     /// Diagnostic line for `--tani`: endpoint, TLS version and cipher, frame counters
@@ -512,6 +521,7 @@ async fn finish<S>(
     token: &str,
     endpoint: &str,
     tls: TlsInfo,
+    local_port: u16,
 ) -> Result<Tunnel, TunnelError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -649,6 +659,7 @@ where
         closed,
         endpoint: endpoint.to_owned(),
         tls,
+        local_port,
     })
 }
 

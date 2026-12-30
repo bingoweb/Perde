@@ -107,7 +107,10 @@ async fn healthz_returns_version_and_protocol() {
     stream.read_to_string(&mut response).await.unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     assert!(response.contains("\"ok\":true"), "{response}");
-    assert!(response.contains("\"version\":\"0.1.0\""), "{response}");
+    assert!(
+        response.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))),
+        "{response}"
+    );
     assert!(response.contains("\"protocol\":1"), "{response}");
 }
 
