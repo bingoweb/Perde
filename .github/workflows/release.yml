@@ -1,0 +1,66 @@
+# Builds the release binaries: perde-relay for Linux x86_64 (VPS) and perde-client for Windows.
+# Card 1.9 extends this workflow with the signed update manifest and GitHub Release publishing.
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  relay-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      RUST_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build perde-relay
+        run: cargo build --locked --release -p perde-relay
+      - name: Upload perde-relay artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perde-relay-linux-x86_64
+          path: target/release/perde-relay
+          if-no-files-found: error
+
+  client-windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      RUST_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build perde-client
+        run: cargo build --locked --release -p perde-client
+      - name: Stage client files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item target/release/perde-client.exe stage/
+          Copy-Item target/release/WinDivert.dll, target/release/WinDivert64.sys stage/
+      - name: Upload perde-client artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perde-client-windows-x86_64
+          path: stage/*
+          if-no-files-found: error
+

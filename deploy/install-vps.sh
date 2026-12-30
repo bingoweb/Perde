@@ -1,0 +1,43 @@
+#!/bin/bash
+# Installs or updates perde-relay on the VPS. Run as root; expects the binary in /root/perde-relay.
+# Usage: bash install-vps.sh /root/perde-relay
+set -euo pipefail
+BIN="${1:-/root/perde-relay}"
+test -f "$BIN"
+
+id -u perde >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/lib/perde --shell /usr/sbin/nologin perde
+install -d -o perde -g perde -m 0750 /etc/perde
+install -d -o perde -g perde -m 0750 /var/lib/perde
+install -o root -g root -m 0755 "$BIN" /usr/local/bin/perde-relay
+
+if [ ! -f /etc/perde/token ]; then
+  openssl rand -hex 32 > /etc/perde/token
+  chown perde:perde /etc/perde/token
+  chmod 0600 /etc/perde/token
+fi
+if [ ! -f /etc/perde/perde.env ]; then
+  cat > /etc/perde/perde.env <<'EOF'
+PERDE_BIND=127.0.0.1:18100
+PERDE_TOKEN_FILE=/etc/perde/token
+PERDE_ALLOWED_PORTS=80,443
+PERDE_DNS_UPSTREAM=1.1.1.1:53
+EOF
+  chown perde:perde /etc/perde/perde.env
+  chmod 0600 /etc/perde/perde.env
+fi
+
+install -o root -g root -m 0644 /root/deploy/perde-relay.service /etc/systemd/system/perde-relay.service
+systemctl daemon-reload
+systemctl enable --now perde-relay.service
+systemctl restart perde-relay.service
+
+install -d -o root -g root -m 0700 /etc/cloudflared/perde
+if [ ! -f /etc/cloudflared/perde/config.yml ]; then
+  echo "WARNING: /etc/cloudflared/perde/config.yml is missing (tunnel credentials + ingress)" >&2
+fi
+if [ -f /etc/cloudflared/perde/config.yml ] && systemctl list-unit-files perde-tunnel.service >/dev/null 2>&1; then
+  systemctl enable --now perde-tunnel.service
+  systemctl restart perde-tunnel.service
+fi
+systemctl --no-pager status perde-relay.service | head -5
+

@@ -1,0 +1,7 @@
+tunnel: <tunnel-uuid>
+credentials-file: /etc/cloudflared/perde/<tunnel-uuid>.json
+ingress:
+  - hostname: perde.taylansoylu.tech
+    service: http://127.0.0.1:18100
+  - service: http_status:404
+

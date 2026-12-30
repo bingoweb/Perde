@@ -1,0 +1,22 @@
+[Unit]
+Description=Perde tunnel relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=perde
+Group=perde
+EnvironmentFile=/etc/perde/perde.env
+ExecStart=/usr/local/bin/perde-relay
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/perde
+
+[Install]
+WantedBy=multi-user.target
+
