@@ -1,15 +1,37 @@
-//! Application state: config, connection model and tunnel lifecycle.
+//! Application state: config, connection model, tunnel lifecycle, auto-start
+//! and the kill switch.
 
+use crate::autostart;
 use crate::config::Config;
+use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
 use crate::tunnel::Tunnel;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// Delay between automatic connection attempts after a failure.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Result sent from the background connection task to the UI thread.
 pub enum AppEvent {
     Connected(Arc<Tunnel>),
     Failed,
+}
+
+/// True when a failed connection should be attempted again.
+#[must_use]
+pub fn retry_due(
+    now: Instant,
+    last_attempt: Option<Instant>,
+    state: ConnectionState,
+    wants_connected: bool,
+    config_complete: bool,
+) -> bool {
+    wants_connected
+        && config_complete
+        && state == ConnectionState::Error
+        && last_attempt.is_some_and(|at| now.saturating_duration_since(at) >= RETRY_INTERVAL)
 }
 
 /// UI-independent application state.
@@ -20,6 +42,9 @@ pub struct App {
     runtime: tokio::runtime::Runtime,
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
+    kill_switch: KillSwitch,
+    wants_connected: bool,
+    last_attempt: Option<Instant>,
 }
 
 impl App {
@@ -37,6 +62,9 @@ impl App {
             runtime,
             tx,
             rx,
+            kill_switch: KillSwitch::new(),
+            wants_connected: false,
+            last_attempt: None,
         }
     }
 
@@ -60,17 +88,52 @@ impl App {
         self.tunnel.clone()
     }
 
+    #[must_use]
+    pub fn kill_switch(&self) -> KillSwitch {
+        self.kill_switch
+    }
+
+    fn config_complete(&self) -> bool {
+        !self.config.server_url.is_empty() && !self.config.token.is_empty()
+    }
+
+    /// Startup hook: install the logon task when the config is complete, connect,
+    /// and block outbound traffic until the tunnel is up.
+    pub fn start(&mut self) {
+        if self.config_complete() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = autostart::install(&exe);
+            }
+            self.connect();
+        } else {
+            self.sync_kill_switch();
+        }
+    }
+
+    fn sync_kill_switch(&mut self) {
+        let state = self.model.state();
+        self.kill_switch.sync(state);
+    }
+
     /// Start connecting with the saved configuration; ignored while busy.
     pub fn connect(&mut self) {
+        self.wants_connected = true;
+        self.attempt_connect();
+    }
+
+    fn attempt_connect(&mut self) {
         if self.model.state().is_busy() {
             return;
         }
-        if self.config.server_url.is_empty() || self.config.token.is_empty() {
+        if !self.config_complete() {
             self.model.apply(Event::ConnectRequested);
             self.model.apply(Event::Failed);
+            self.sync_kill_switch();
             return;
         }
         self.model.apply(Event::ConnectRequested);
+        self.last_attempt = Some(Instant::now());
+        self.sync_kill_switch();
         let tx = self.tx.clone();
         let url = self.config.server_url.clone();
         let token = self.config.token.clone();
@@ -88,10 +151,12 @@ impl App {
 
     /// Close the tunnel and return to the disconnected state.
     pub fn disconnect(&mut self) {
+        self.wants_connected = false;
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }
         self.model.apply(Event::DisconnectRequested);
+        self.sync_kill_switch();
     }
 
     /// Primary button: connect when idle, disconnect when connected.
@@ -103,7 +168,8 @@ impl App {
         }
     }
 
-    /// Drain background results; returns true when the visible state changed.
+    /// Drain background results and schedule retries; returns true when the visible
+    /// state changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok(event) = self.rx.try_recv() {
@@ -112,6 +178,7 @@ impl App {
                     if self.model.state() == ConnectionState::Connecting {
                         self.tunnel = Some(tunnel);
                         self.model.apply(Event::Connected);
+                        self.sync_kill_switch();
                         changed = true;
                     } else {
                         tunnel.close();
@@ -120,25 +187,45 @@ impl App {
                 AppEvent::Failed => {
                     if self.model.state() == ConnectionState::Connecting {
                         self.model.apply(Event::Failed);
+                        self.sync_kill_switch();
                         changed = true;
                     }
                 }
             }
         }
+        if retry_due(
+            Instant::now(),
+            self.last_attempt,
+            self.model.state(),
+            self.wants_connected,
+            self.config_complete(),
+        ) {
+            self.attempt_connect();
+            changed = true;
+        }
         changed
     }
 
-    /// Close the tunnel on exit.
+    /// Close the tunnel on exit and remove the firewall rules it created.
     pub fn shutdown(&mut self) {
+        self.wants_connected = false;
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }
+        killswitch::remove_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn complete_config() -> Config {
+        Config {
+            server_url: "wss://perde.example/tunnel".to_owned(),
+            token: "tok".to_owned(),
+        }
+    }
 
     #[test]
     fn missing_config_fails_without_network() {
@@ -159,11 +246,80 @@ mod tests {
     #[test]
     fn update_config_keeps_values() {
         let mut app = App::new(Config::default());
-        let config = Config {
-            server_url: "wss://perde.example/tunnel".to_owned(),
-            token: "tok".to_owned(),
-        };
+        let config = complete_config();
         app.update_config(config.clone());
         assert_eq!(app.config(), &config);
+    }
+
+    #[test]
+    fn retry_is_due_only_for_failed_wanted_complete_requests_after_five_seconds() {
+        let now = Instant::now();
+        let old = now - RETRY_INTERVAL - Duration::from_millis(1);
+        let fresh = now - Duration::from_secs(1);
+        assert!(retry_due(
+            now,
+            Some(old),
+            ConnectionState::Error,
+            true,
+            true
+        ));
+        assert!(!retry_due(
+            now,
+            Some(fresh),
+            ConnectionState::Error,
+            true,
+            true
+        ));
+        assert!(!retry_due(
+            now,
+            Some(old),
+            ConnectionState::Connected,
+            true,
+            true
+        ));
+        assert!(!retry_due(
+            now,
+            Some(old),
+            ConnectionState::Connecting,
+            true,
+            true
+        ));
+        assert!(!retry_due(
+            now,
+            Some(old),
+            ConnectionState::Disconnected,
+            true,
+            true
+        ));
+        assert!(!retry_due(
+            now,
+            Some(old),
+            ConnectionState::Error,
+            false,
+            true
+        ));
+        assert!(!retry_due(
+            now,
+            Some(old),
+            ConnectionState::Error,
+            true,
+            false
+        ));
+        assert!(!retry_due(now, None, ConnectionState::Error, true, true));
+        assert_eq!(RETRY_INTERVAL, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn kill_switch_stays_off_when_execution_is_disabled() {
+        let mut app = App::new(complete_config());
+        // Without the desktop entry point enabling execution, sync does not touch
+        // the firewall, so the applied flag stays false.
+        app.start();
+        assert_eq!(app.state(), ConnectionState::Connecting);
+        assert!(!app.kill_switch().applied());
+        app.disconnect();
+        assert_eq!(app.state(), ConnectionState::Disconnected);
+        assert!(!app.kill_switch().applied());
+        app.shutdown();
     }
 }

@@ -2,9 +2,11 @@
 
 pub mod app;
 pub mod auth;
+pub mod autostart;
 pub mod bridge;
 pub mod capture;
 pub mod config;
+pub mod killswitch;
 pub mod model;
 pub mod text;
 pub mod tunnel;
