@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "verifiedAtUtc": "2026-12-30T04:52:33Z",
-  "scope": "1.7: rustls 0.23.49 ClientConfig with_protocol_versions TLS13-only and ALPN alpn_protocols; negotiated cipher/version read from the ClientConnection",
+  "verifiedAtUtc": "2026-12-30T05:36:22Z",
+  "scope": "1.9: ed25519-dalek 3.0.0 verify path (VerifyingKey::from_bytes, Signature::from_bytes, verify) for the signed update manifest; recommended verify_strict",
   "libraries": [
     {
-      "libraryId": "/rustls/rustls",
-      "verified": "2026-12-30 1.7: ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]) restricts the client to TLS 1.3; config.alpn_protocols carries http/1.1 and the negotiated values are read from the connection after the handshake (query: \"rustls 0.23.49 ClientConfig builder_with_provider with_protocol_versions TLS13 only ALPN alpn_protocols and ClientConnection negotiated_cipher_suite protocol_version\")"
+      "libraryId": "/dalek-cryptography/curve25519-dalek",
+      "verified": "2026-12-30 1.9: ed25519-dalek 3.0.0 exposes VerifyingKey/SigningKey; README recommends verify_strict() to avoid weak-key forgeries, so the manifest check uses verify_strict (query: \"ed25519-dalek 3.0.0 VerifyingKey::from_bytes verify Signature::from_bytes SigningKey::from_bytes sign\")"
     }
   ],
   "vendorSources": []

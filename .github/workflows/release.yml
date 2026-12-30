@@ -1,5 +1,5 @@
-# Builds the release binaries: perde-relay for Linux x86_64 (VPS) and perde-client for Windows.
-# Card 1.9 extends this workflow with the signed update manifest and GitHub Release publishing.
+# Builds the release binaries and publishes a signed GitHub Release on every gated push to main.
+# The release carries a signed manifest.json (Ed25519) that the client verifies before installing.
 name: release
 
 on:
@@ -10,13 +10,14 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release.yml"
+      - "docs/surum-notlari/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  relay-linux:
+  gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -26,42 +27,103 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain
         run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Install modern-tara CLI
+        run: |
+          curl -sSL -o /tmp/modern-tara.zip https://github.com/bingoweb/modern-tara/releases/download/v0.12.0/modern-tara-x86_64-unknown-linux-gnu.zip
+          unzip -q -o /tmp/modern-tara.zip modern-tara -d /tmp/modern-tara
+          sudo install -m 0755 /tmp/modern-tara/modern-tara /usr/local/bin/modern-tara
+      - name: Full gate (pwsh scripts/kapi.ps1)
+        run: pwsh -NoProfile -File scripts/kapi.ps1
+
+  publish:
+    needs: gate
+    if: "!startsWith(github.event.head_commit.message, 'Sürüm')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    env:
+      RUST_TOOLCHAIN: 1.100.1
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Rust toolchain
+        run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
       - name: Build perde-relay
         run: cargo build --locked --release -p perde-relay
-      - name: Upload perde-relay artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: perde-relay-linux-x86_64
-          path: target/release/perde-relay
-          if-no-files-found: error
-
-  client-windows:
-    runs-on: windows-2025
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: 0
-      RUST_TOOLCHAIN: 1.100.1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
       - name: Build perde-client
         run: cargo build --locked --release -p perde-client
-      - name: Stage client files
-        shell: pwsh
+      - name: Stage release files
         run: |
-          New-Item -ItemType Directory -Force stage | Out-Null
-          Copy-Item target/release/perde-client.exe stage/
-          Copy-Item target/release/WinDivert.dll, target/release/WinDivert64.sys stage/
-      - name: Upload perde-client artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: perde-client-windows-x86_64
-          path: stage/*
-          if-no-files-found: error
-
+          mkdir -p dist
+          cp target/release/perde-relay dist/perde-relay
+          cp target/release/perde-client.exe dist/perde-client.exe 2>/dev/null || cp target/release/perde-client dist/perde-client.exe
+          cp crates/perde-client/resources/windivert/WinDivert.dll dist/WinDivert.dll
+          cp crates/perde-client/resources/windivert/WinDivert64.sys dist/WinDivert64.sys
+      - name: Build and sign manifest
+        env:
+          SIGNING_KEY_B64: ${{ secrets.PERDE_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="v$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || gh release view "$TAG" >/dev/null 2>&1; then
+            echo "SKIP_RELEASE=1" >> "$GITHUB_ENV"
+            echo "Release $TAG already exists; nothing to publish."
+          else
+            echo "SKIP_RELEASE=0" >> "$GITHUB_ENV"
+          fi
+          python3 - "$VERSION" <<'PY'
+          import hashlib, json, os, sys
+          version = sys.argv[1]
+          base = f"https://github.com/bingoweb/Perde/releases/download/v{version}"
+          files = {}
+          for name in ["perde-client.exe", "WinDivert.dll", "WinDivert64.sys", "perde-relay"]:
+              path = os.path.join("dist", name)
+              with open(path, "rb") as handle:
+                  data = handle.read()
+              files[name] = {"url": f"{base}/{name}", "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+          manifest = {"version": version, "files": files}
+          with open("dist/manifest.json", "w", encoding="utf-8", newline="\n") as handle:
+              json.dump(manifest, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+          printf '302e020100300506032b657004220420' | xxd -r -p > dist/key.der
+          echo "$SIGNING_KEY_B64" | base64 -d >> dist/key.der
+          openssl pkey -inform DER -in dist/key.der -out dist/key.pem
+          rm -f dist/key.der
+          openssl pkeyutl -sign -inkey dist/key.pem -rawin -in dist/manifest.json -out dist/manifest.sig
+          base64 -w0 dist/manifest.sig > dist/manifest.json.sig
+          rm -f dist/key.pem dist/manifest.sig
+      - name: Publish GitHub Release
+        if: env.SKIP_RELEASE == '0'
+        run: |
+          set -euo pipefail
+          NOTE="docs/surum-notlari/$VERSION.md"
+          if [ -f "$NOTE" ]; then
+            NOTES_ARGS=(--notes-file "$NOTE")
+          else
+            NOTES_ARGS=(--notes "Perde $VERSION")
+          fi
+          gh release create "$TAG" dist/perde-client.exe dist/WinDivert.dll dist/WinDivert64.sys dist/perde-relay dist/manifest.json dist/manifest.json.sig --title "Perde $VERSION" "${NOTES_ARGS[@]}"
+      - name: Bump patch version for the next release
+        if: env.SKIP_RELEASE == '0'
+        run: |
+          set -euo pipefail
+          IFS=. read -r MAJOR MINOR PATCH <<< "$VERSION"
+          NEXT="$MAJOR.$MINOR.$((PATCH + 1))"
+          sed -i -E "0,/^version = \"[0-9]+\.[0-9]+\.[0-9]+\"/s//version = \"$NEXT\"/" Cargo.toml
+          cargo check --workspace --all-targets >/dev/null 2>&1 || true
+          git config user.name "Taylan Soylu"
+          git config user.email "6751394+bingoweb@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "Sürüm $VERSION yayımlandı"
+          git push origin HEAD:main

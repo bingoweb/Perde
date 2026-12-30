@@ -10,6 +10,7 @@ pub mod killswitch;
 pub mod model;
 pub mod text;
 pub mod tunnel;
+pub mod update;
 pub mod wire;
 
 #[cfg(windows)]

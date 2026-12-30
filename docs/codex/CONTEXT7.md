@@ -11,6 +11,8 @@ Maintained by Claude (CONTEXT7 PROTOCOL in AGENTS.md). Every id below was checke
 | HMAC proof | `hmac` 0.13.0, `sha2` 0.11.3 | not indexed under the tried id `/rustcrypto/mac`; use the vendor docs | https://docs.rs/hmac/0.13.0/hmac/ |
 | Random nonces | `rand` 0.10.5 | not looked up yet | https://docs.rs/rand/0.10.5/rand/ |
 | Async runtime | `tokio` 1.55.1 | not looked up yet | https://docs.rs/tokio/1.55.1/tokio/ |
+| Update signature | `ed25519-dalek` 3.0.0 | `/dalek-cryptography/curve25519-dalek` (ed25519-dalek README) | https://docs.rs/ed25519-dalek/3.0.0/ed25519_dalek/ |
+| HTTP client (update) | `ureq` 3.6.1 | not looked up; vendor docs | https://docs.rs/ureq/3.6.1/ureq/ |
 | Win32 API (`windows-sys`) | `windows-sys` 0.101.0 | `/microsoft/windows-rs` | https://microsoft.github.io/windows-docs-rs/ |
 | Rust standard library | `rustc` 1.100.1 | `/websites/doc_rust-lang_stable_std` | https://doc.rust-lang.org/std/ |
 | Context7 itself | only through `talvora_context7_docs {libraryId, query}`, which records every query | `/upstash/context7` | https://context7.com/docs |

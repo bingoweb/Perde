@@ -58,8 +58,12 @@ struct Traffic {
 }
 
 impl App {
-    /// Build the app state with the given configuration.
+    /// Build the app state with the given configuration. A staged update from the
+    /// previous run is applied to the executable before anything else.
     pub fn new(config: Config) -> Self {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = crate::update::apply_pending_update(&crate::update::update_dir(), &exe);
+        }
         let (tx, rx) = channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -119,6 +123,24 @@ impl App {
         } else {
             self.sync_kill_switch();
         }
+        // Daily signed update check in the background; failures are ignored.
+        let runtime = self.runtime.handle().clone();
+        runtime.spawn(async move {
+            let check = tokio::task::spawn_blocking(|| {
+                crate::update::check_for_update(
+                    env!("CARGO_PKG_VERSION"),
+                    crate::update::MANIFEST_URL,
+                )
+            })
+            .await;
+            if let Ok(Ok(Some(manifest))) = check {
+                let dir = crate::update::update_dir();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::update::stage_update(&dir, &manifest)
+                })
+                .await;
+            }
+        });
     }
 
     fn sync_kill_switch(&mut self) {
