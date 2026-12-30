@@ -25,6 +25,7 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 3. **VPS relay:** mevcut Hostinger VPS'te `perde-relay`; tünel ucu, hedef bağlantıları, DNS çözme. Kabul: kart 1.2, 1.8.
 4. **Açılışta otomatik bağlanma ve kill switch:** Windows açılınca bağlanır; tünel düşünce internet kesilir, sızıntı olmaz. Kabul: kart 1.6; kapı 1.
 5. **Sistem tepsisi + sade koyu pencere:** bağlan/kes, durum, ayarlar (sunucu adresi, token). Kabul: kart 1.5, tasarım `docs/DESIGN.md`.
+   Ayrıca ayarlarda iki anahtar vardır: "Bağlantı düşünce interneti kes" ve "Windows açılışında başlat"; ikisi de varsayılan açıktır.
 6. **Otomatik güncelleme:** GitHub Releases'ten imzalı sürümler. Kabul: kart 1.9.
 
 ## 5. Bilinçli olarak yapılmayacaklar
