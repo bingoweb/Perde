@@ -1,10 +1,18 @@
 //! Perde Windows client library.
 
+pub mod app;
 pub mod auth;
 pub mod bridge;
 pub mod capture;
+pub mod config;
+pub mod model;
 pub mod text;
 pub mod tunnel;
+
+#[cfg(windows)]
+pub mod tray;
+#[cfg(windows)]
+pub mod ui;
 
 /// Client-area width of the main window in logical pixels (docs/DESIGN.md).
 pub const WINDOW_WIDTH: i32 = 380;
@@ -15,13 +23,10 @@ pub const MARGIN: i32 = 24;
 /// Height of the primary button.
 pub const BUTTON_HEIGHT: i32 = 40;
 
-#[cfg(windows)]
-mod win;
-
 /// Start the desktop application and block until it exits.
 #[cfg(windows)]
 pub fn run() {
-    win::run();
+    ui::run();
 }
 
 #[cfg(test)]

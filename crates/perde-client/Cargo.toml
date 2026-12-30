@@ -17,6 +17,7 @@ tokio-tungstenite.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 rand.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windivert.workspace = true
@@ -25,6 +26,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

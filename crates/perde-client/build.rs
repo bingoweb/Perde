@@ -16,7 +16,7 @@ fn main() {
     let out = std::path::PathBuf::from(&out_dir);
     let profile_dir = out
         .ancestors()
-        .nth(3)
+        .nth(4)
         .map(std::path::Path::to_path_buf)
         .unwrap_or(out);
     for name in ["WinDivert.dll", "WinDivert64.sys"] {

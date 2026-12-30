@@ -548,6 +548,7 @@ dependencies = [
  "perde-core",
  "rand 0.10.5",
  "rustls",
+ "serde_json",
  "sha2",
  "tokio",
  "tokio-rustls",

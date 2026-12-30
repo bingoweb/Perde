@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "verifiedAtUtc": "2026-12-29T22:01:51Z",
-  "scope": "1.4: windivert 0.6.0 API (WinDivert::network, recv/send, WinDivertPacket::new, WinDivertAddress, CloseAction, WinDivertFlags) for the capture layer",
-  "libraries": [],
-  "noLookup": "1.4: windivert is not in Context7 (id /rust-windivert/windivert returned 404); facts checked on the docs.rs vendor pages",
-  "vendorSources": [
-    "https://docs.rs/windivert/0.6.0/windivert/",
-    "https://docs.rs/windivert/0.6.0/windivert/struct.WinDivert.html",
-    "https://docs.rs/windivert/0.6.0/windivert/packet/struct.WinDivertPacket.html"
-  ]
+  "verifiedAtUtc": "2026-12-30T04:07:57Z",
+  "scope": "1.5: windows-sys 0.101.0 CreateDIBSection (top-down 32-bit DIB, ppvbits) and CreateIconIndirect (ICONINFO with hbmColor/hbmMask) for the runtime tray icons",
+  "libraries": [
+    {
+      "libraryId": "/microsoft/windows-rs",
+      "verified": "2026-12-30 1.5: CreateDIBSection(hdc, &BITMAPINFO, DIB_RGB_COLORS, &mut bits, null, 0) fills the 32-bit pixel buffer and CreateIconIndirect(&ICONINFO{fIcon, hbmMask, hbmColor}) builds the HICON; both are gated by Win32_Graphics_Gdi + Win32_Foundation (query: \"windows-sys 0.101.0 CreateDIBSection BITMAPINFO top-down 32-bit and CreateIconIndirect ICONINFO with monochrome mask for a runtime-drawn HICON\")"
+    }
+  ],
+  "vendorSources": []
 }
