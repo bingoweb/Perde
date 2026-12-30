@@ -325,3 +325,33 @@ async fn dns_failure_returns_empty_payload() {
     assert_eq!(reply.kind, FrameKind::DnsResponse);
     assert_eq!(reply.payload.len(), 0);
 }
+
+#[tokio::test]
+async fn tcp_dns_reuses_configured_resolver_for_sequential_queries() {
+    let port = echo_server().await;
+    let addr = start_relay(
+        "tok",
+        vec![53],
+        false,
+        SocketAddr::from(([127, 0, 0, 1], port)),
+    )
+    .await;
+    let mut ws = authenticated(addr, "tok").await;
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Open, 5, open_payload("192.168.1.1", 53)),
+    )
+    .await;
+    assert_eq!(recv(&mut ws).await.kind, FrameKind::OpenOk);
+    for id in [1, 2] {
+        let query = vec![0, 2, 0, id];
+        send(&mut ws, &Frame::new(FrameKind::Data, 5, query.clone())).await;
+        let mut result = Vec::new();
+        while result.len() < query.len() {
+            let reply = recv(&mut ws).await;
+            assert_eq!(reply.kind, FrameKind::Data);
+            result.extend(reply.payload);
+        }
+        assert_eq!(result, query);
+    }
+}

@@ -138,22 +138,33 @@ fn http_get(url: &str) -> Result<Vec<u8>, UpdateError> {
         .map_err(|err| format!("read {url}: {err}"))
 }
 
+pub struct SignedRelease {
+    manifest: Manifest,
+    bytes: Vec<u8>,
+    signature: String,
+}
+
 /// Fetch the manifest and its signature, verify the signature and return the
 /// manifest only when its version is newer than `current_version`.
 pub fn check_for_update(
     current_version: &str,
     manifest_url: &str,
-) -> Result<Option<Manifest>, UpdateError> {
+) -> Result<Option<SignedRelease>, UpdateError> {
     let manifest_bytes = http_get(manifest_url)?;
     let signature = String::from_utf8(http_get(&format!("{manifest_url}.sig"))?)
         .map_err(|_| "signature is not UTF-8".to_owned())?;
     if !verify_signature(UPDATE_PUBLIC_KEY, &manifest_bytes, &signature) {
         return Err("manifest signature is invalid".to_owned());
     }
-    let text = String::from_utf8(manifest_bytes).map_err(|_| "manifest is not UTF-8".to_owned())?;
-    let manifest = parse_manifest(&text)?;
+    let text =
+        std::str::from_utf8(&manifest_bytes).map_err(|_| "manifest is not UTF-8".to_owned())?;
+    let manifest = parse_manifest(text)?;
     if is_newer(current_version, &manifest.version) {
-        Ok(Some(manifest))
+        Ok(Some(SignedRelease {
+            manifest,
+            bytes: manifest_bytes,
+            signature,
+        }))
     } else {
         Ok(None)
     }
@@ -169,7 +180,10 @@ pub fn update_dir() -> PathBuf {
 }
 
 /// Download every Windows file of `manifest` into `dir`, verifying its SHA-256.
-pub fn stage_update(dir: &Path, manifest: &Manifest) -> Result<(), UpdateError> {
+pub fn stage_update(dir: &Path, release: &SignedRelease) -> Result<(), UpdateError> {
+    let manifest = &release.manifest;
+    let staging = dir.join(format!("staging-{}", std::process::id()));
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     for name in WINDOWS_FILES {
         let file = manifest
@@ -177,77 +191,125 @@ pub fn stage_update(dir: &Path, manifest: &Manifest) -> Result<(), UpdateError> 
             .get(name)
             .ok_or_else(|| format!("manifest has no {name}"))?;
         let bytes = http_get(&file.url)?;
-        if sha256_hex(&bytes) != file.sha256 {
+        if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
             return Err(format!("checksum mismatch for {name}"));
         }
-        std::fs::write(dir.join(name), &bytes).map_err(|err| err.to_string())?;
+        std::fs::write(staging.join(name), &bytes).map_err(|err| err.to_string())?;
     }
-    std::fs::write(dir.join("version.txt"), &manifest.version).map_err(|err| err.to_string())?;
+    std::fs::write(staging.join("manifest.json"), &release.bytes).map_err(|e| e.to_string())?;
+    std::fs::write(staging.join("manifest.json.sig"), &release.signature)
+        .map_err(|e| e.to_string())?;
+    // The signature is the commit marker. Never publish it before the payload.
+    let marker = dir.join("manifest.json.sig");
+    if marker.exists() {
+        std::fs::remove_file(&marker).map_err(|e| e.to_string())?;
+    }
+    for name in WINDOWS_FILES
+        .into_iter()
+        .chain(["manifest.json", "manifest.json.sig"])
+    {
+        std::fs::rename(staging.join(name), dir.join(name)).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_dir(staging);
     Ok(())
 }
 
-/// True when a staged update waits in `dir`.
 #[must_use]
 pub fn has_pending_update(dir: &Path) -> bool {
-    WINDOWS_FILES.iter().all(|name| dir.join(name).is_file())
+    WINDOWS_FILES
+        .into_iter()
+        .chain(["manifest.json", "manifest.json.sig"])
+        .all(|name| dir.join(name).is_file())
 }
 
-/// Apply a staged update next to `current_exe`: the running exe is kept as
-/// `perde-client.old.exe` for rollback, then the new files are copied in.
-/// A failure leaves the current executable untouched.
 pub fn apply_pending_update(dir: &Path, current_exe: &Path) -> Result<bool, UpdateError> {
-    if !has_pending_update(dir) {
+    apply_signed(dir, current_exe, UPDATE_PUBLIC_KEY)
+}
+
+fn apply_signed(dir: &Path, current: &Path, key: &str) -> Result<bool, UpdateError> {
+    use std::fs;
+    if !has_pending_update(dir) || !current.is_file() {
         return Ok(false);
     }
-    let Some(target_dir) = current_exe.parent() else {
+    let root = current.parent().ok_or("missing install directory")?;
+    let raw = fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())?;
+    let sig = fs::read_to_string(dir.join("manifest.json.sig")).map_err(|e| e.to_string())?;
+    if !verify_signature(key, &raw, &sig) {
+        return Err("invalid staged signature".into());
+    }
+    let manifest = parse_manifest(std::str::from_utf8(&raw).map_err(|e| e.to_string())?)?;
+    if !is_newer(env!("CARGO_PKG_VERSION"), &manifest.version) {
         return Ok(false);
-    };
-    if !target_dir.is_dir() {
-        return Ok(false);
     }
-    let current = current_exe.to_path_buf();
-    let backup = target_dir.join("perde-client.old.exe");
-    let staged_exe = dir.join("perde-client.exe");
-    let new_bytes = std::fs::read(&staged_exe).map_err(|err| err.to_string())?;
-    // Stage the new exe first; nothing on disk changes until all pieces are ready.
-    let temp_exe = target_dir.join("perde-client.new.exe");
-    std::fs::write(&temp_exe, &new_bytes).map_err(|err| format!("stage exe: {err}"))?;
-    // Always refresh the rollback copy (an older backup would make the rename fail).
-    if backup.is_file() && std::fs::remove_file(&backup).is_err() {
-        let _ = std::fs::remove_file(&temp_exe);
-        return Err("old backup could not be removed".to_owned());
+    let mut replacements = Vec::new();
+    for name in WINDOWS_FILES {
+        let file = manifest.files.get(name).ok_or("incomplete release")?;
+        let bytes = fs::read(dir.join(name)).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
+            return Err(format!("staged file mismatch: {name}"));
+        }
+        let dest = if name == WINDOWS_FILES[0] {
+            current.to_owned()
+        } else {
+            root.join(name)
+        };
+        if fs::read(&dest).is_ok_and(|old| old == bytes) {
+            continue;
+        }
+        let backup = if name == WINDOWS_FILES[0] {
+            root.join("perde-client.old.exe")
+        } else {
+            root.join(format!("{name}.old"))
+        };
+        replacements.push((dest, backup, bytes));
     }
-    // The running executable cannot be overwritten in place on Windows; a rename
-    // of the running image is allowed, then the new image takes its name. If the
-    // rename fails, the update stays staged and is retried on the next start.
-    if let Err(err) = std::fs::rename(&current, &backup) {
-        let _ = std::fs::remove_file(&temp_exe);
-        return Err(format!("running exe could not be moved: {err}"));
-    }
-    if let Err(err) = std::fs::rename(&temp_exe, &current) {
-        let _ = std::fs::rename(&backup, &current);
-        return Err(format!("new exe could not be placed: {err}"));
-    }
-    // Only after the exe swap succeeded are the WinDivert files replaced; a
-    // failure here rolls the exe back so the old version stays consistent.
-    for name in ["WinDivert.dll", "WinDivert64.sys"] {
-        let staged = dir.join(name);
-        if staged.is_file() {
-            let target = target_dir.join(name);
-            let temp = target_dir.join(format!("{name}.new"));
-            let step = std::fs::copy(&staged, &temp).and_then(|_| std::fs::rename(&temp, &target));
-            if let Err(err) = step {
-                let _ = std::fs::remove_file(&temp);
-                let _ = std::fs::remove_file(&current);
-                let _ = std::fs::rename(&backup, &current);
-                return Err(format!("replace {name}: {err}"));
+    // Prepare verified bytes on the installation volume before moving originals.
+    let temp = root.join(format!(".perde-{}", std::process::id()));
+    fs::create_dir(&temp).map_err(|e| e.to_string())?;
+    let mut moved = Vec::new();
+    let result = (|| -> std::io::Result<()> {
+        for (i, (_, _, bytes)) in replacements.iter().enumerate() {
+            fs::write(temp.join(i.to_string()), bytes)?;
+        }
+        for (i, (dest, backup, _)) in replacements.iter().enumerate() {
+            let existed = dest.try_exists()?;
+            if existed {
+                if !dest.is_file() {
+                    return Err(std::io::Error::other("invalid destination"));
+                }
+                if backup.try_exists()? {
+                    fs::remove_file(backup)?;
+                }
+                fs::rename(dest, backup)?;
+            }
+            moved.push((dest, backup, existed));
+            fs::rename(temp.join(i.to_string()), dest)?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(temp);
+    if let Err(err) = result {
+        let mut failures = Vec::new();
+        for (dest, backup, existed) in moved.into_iter().rev() {
+            let restored = if existed {
+                fs::rename(backup, dest)
+            } else if dest.exists() {
+                fs::remove_file(dest)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = restored {
+                failures.push(e.to_string());
             }
         }
+        return Err(format!(
+            "update failed: {err}, restore failures: {failures:?}"
+        ));
     }
-    for name in WINDOWS_FILES {
-        let _ = std::fs::remove_file(dir.join(name));
+    let _ = fs::remove_file(dir.join("manifest.json.sig"));
+    for name in WINDOWS_FILES.into_iter().chain(["manifest.json"]) {
+        let _ = fs::remove_file(dir.join(name));
     }
-    let _ = std::fs::remove_file(dir.join("version.txt"));
     Ok(true)
 }
 
@@ -346,6 +408,20 @@ mod tests {
         assert!(check_due(Some(now - Duration::from_hours(24)), now));
     }
 
+    fn seal(dir: &Path) -> String {
+        let (key, public) = test_keys();
+        let mut files = serde_json::Map::new();
+        for name in WINDOWS_FILES {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            files.insert(name.into(),serde_json::json!({"size":bytes.len(),"url":"https://example.invalid","sha256":sha256_hex(&bytes)}));
+        }
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"version":"99.1.1","files":files})).unwrap();
+        std::fs::write(dir.join("manifest.json.sig"), sign(&key, &bytes)).unwrap();
+        std::fs::write(dir.join("manifest.json"), bytes).unwrap();
+        public
+    }
+
     #[test]
     fn pending_update_needs_all_three_files_and_apply_without_pending_is_noop() {
         let dir = std::env::temp_dir().join(format!("perde-update-test-{}", std::process::id()));
@@ -356,6 +432,8 @@ mod tests {
         assert!(!has_pending_update(&dir));
         std::fs::write(dir.join("WinDivert.dll"), b"dll").unwrap();
         std::fs::write(dir.join("WinDivert64.sys"), b"sys").unwrap();
+        assert!(!has_pending_update(&dir));
+        seal(&dir);
         assert!(has_pending_update(&dir));
         let missing_exe = dir.join("work").join("perde-client.exe");
         assert!(!apply_pending_update(&dir, &missing_exe).unwrap());
@@ -376,7 +454,21 @@ mod tests {
         std::fs::write(dir.join("perde-client.exe"), b"new-exe").unwrap();
         std::fs::write(dir.join("WinDivert.dll"), b"new-dll").unwrap();
         std::fs::write(dir.join("WinDivert64.sys"), b"new-sys").unwrap();
-        assert!(apply_pending_update(&dir, &exe).unwrap());
+        let key = seal(&dir);
+        std::fs::write(dir.join("WinDivert64.sys"), b"changed").unwrap();
+        assert!(apply_signed(&dir, &exe, &key).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-exe");
+        std::fs::write(dir.join("WinDivert64.sys"), b"new-sys").unwrap();
+        let blocked = work.join("WinDivert64.sys");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(apply_signed(&dir, &exe, &key).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-exe");
+        assert_eq!(
+            std::fs::read(work.join("WinDivert.dll")).unwrap(),
+            b"old-dll"
+        );
+        std::fs::remove_dir(blocked).unwrap();
+        assert!(apply_signed(&dir, &exe, &key).unwrap());
         assert_eq!(std::fs::read(&exe).unwrap(), b"new-exe");
         assert_eq!(
             std::fs::read(work.join("perde-client.old.exe")).unwrap(),
@@ -395,7 +487,7 @@ mod tests {
         std::fs::write(dir.join("perde-client.exe"), b"newer-exe").unwrap();
         std::fs::write(dir.join("WinDivert.dll"), b"newer-dll").unwrap();
         std::fs::write(dir.join("WinDivert64.sys"), b"newer-sys").unwrap();
-        assert!(apply_pending_update(&dir, &exe).unwrap());
+        assert!(apply_signed(&dir, &exe, &seal(&dir)).unwrap());
         assert_eq!(std::fs::read(&exe).unwrap(), b"newer-exe");
         assert_eq!(
             std::fs::read(work.join("perde-client.old.exe")).unwrap(),

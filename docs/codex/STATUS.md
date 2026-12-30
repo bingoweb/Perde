@@ -58,6 +58,8 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-30 — Codex, user-requested follow-up to 2.4. Reconciled the 13 findings against 2546986. See docs/DUZELTMELER.md for changes, attribution, test evidence and remaining field checks. Updated the release notes for 0.1.5. Linux full gate passed (122 tests). Windows GNU client build, test compilation and Clippy passed. No live firewall, driver or server changes. Gate 1 remains open.
+
 - 2026-12-30 — Claude, review CI follow-up: the bump step's `cargo update --workspace --offline` failed in the publish job (no registry cache there, run 52810462553) after v0.1.4 had already been published; step now uses `cargo update --workspace`; Cargo.toml moved to 0.1.5 with the lock synced so the next push publishes v0.1.5.
 - 2026-12-30 — Claude, independent code review (15 findings) applied:
   - kill switch: block-all rule replaced by per-profile default outbound block (`firewallpolicy blockinbound,blockoutbound`) plus allow rules for perde-client.exe and loopback; lift restores `blockinbound,allowoutbound` and removes allow rules (block rules no longer override the tunnel).

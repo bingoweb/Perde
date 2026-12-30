@@ -10,53 +10,102 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 /// A destination an application wanted to reach before the capture layer rewrote it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Target {
     pub host: String,
     pub port: u16,
 }
 
-/// Mapping from the application's source port to the original destination.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Flow {
+    source: SocketAddr,
+    target: Target,
+}
+
+#[derive(Debug, Default)]
+struct Routes {
+    by_port: HashMap<u16, (Flow, Option<std::time::Instant>)>,
+    by_flow: HashMap<Flow, u16>,
+    cursor: u16,
+}
+
 #[derive(Debug, Default)]
 pub struct PortMap {
-    inner: Mutex<HashMap<u16, Target>>,
+    inner: Mutex<Routes>,
 }
 
 impl PortMap {
-    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn insert(&self, source_port: u16, target: Target) {
-        self.inner
-            .lock()
-            .expect("port map lock")
-            .insert(source_port, target);
+    #[cfg(test)]
+    pub fn insert(&self, port: u16, target: Target) {
+        self.register(SocketAddr::from(([127, 0, 0, 1], port)), target);
     }
 
-    #[must_use]
-    pub fn get(&self, source_port: u16) -> Option<Target> {
-        self.inner
-            .lock()
-            .expect("port map lock")
-            .get(&source_port)
-            .cloned()
+    pub fn register(&self, source: SocketAddr, target: Target) -> Option<u16> {
+        let flow = Flow { source, target };
+        let mut routes = self.inner.lock().expect("port map");
+        if let Some(port) = routes.by_flow.get(&flow) {
+            return Some(*port);
+        }
+        let now = std::time::Instant::now();
+        if routes.by_port.len() >= 1024 {
+            let Routes {
+                by_port, by_flow, ..
+            } = &mut *routes;
+            by_port.retain(|_, (old, since)| {
+                if since.is_some_and(|t| now.duration_since(t).as_secs() >= 30) {
+                    by_flow.remove(old);
+                    return false;
+                }
+                true
+            });
+        }
+        let mut port = source.port();
+        if port == DEFAULT_BRIDGE_PORT || routes.by_port.contains_key(&port) {
+            port = (0..16384).find_map(|_| {
+                routes.cursor = routes.cursor.wrapping_add(1);
+                let candidate = 49152 + (routes.cursor % 16384);
+                (!routes.by_port.contains_key(&candidate)).then_some(candidate)
+            })?;
+        }
+        routes.by_flow.insert(flow.clone(), port);
+        routes.by_port.insert(port, (flow, Some(now)));
+        Some(port)
     }
 
-    pub fn remove(&self, source_port: u16) -> Option<Target> {
-        self.inner
-            .lock()
-            .expect("port map lock")
-            .remove(&source_port)
+    fn accept(&self, peer: SocketAddr) -> Option<Target> {
+        let mut routes = self.inner.lock().expect("port map");
+        let (flow, pending) = routes.by_port.get_mut(&peer.port())?;
+        if flow.source.ip() != peer.ip() || pending.take().is_none() {
+            return None;
+        }
+        Some(flow.target.clone())
     }
 
-    #[must_use]
+    pub fn original(&self, port: u16) -> Option<(u16, Target)> {
+        let routes = self.inner.lock().expect("port map");
+        let flow = &routes.by_port.get(&port)?.0;
+        Some((flow.source.port(), flow.target.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, port: u16) -> Option<Target> {
+        Some(self.original(port)?.1)
+    }
+
+    pub fn remove(&self, port: u16) -> Option<Target> {
+        let mut routes = self.inner.lock().expect("port map");
+        let (flow, _) = routes.by_port.remove(&port)?;
+        routes.by_flow.remove(&flow);
+        Some(flow.target)
+    }
+
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("port map lock").len()
+        self.inner.lock().expect("port map").by_port.len()
     }
-
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -72,7 +121,7 @@ pub struct DnsRequest {
 }
 
 /// Rewritten packets to inject back into the network stack (inbound direction).
-pub type InjectSender = mpsc::UnboundedSender<Vec<u8>>;
+pub type InjectSender = mpsc::Sender<Vec<u8>>;
 
 /// TCP port the capture layer rewrites web traffic to.
 pub const DEFAULT_BRIDGE_PORT: u16 = 18080;
@@ -226,18 +275,37 @@ impl DnsCache {
     #[must_use]
     pub fn get(&self, key: &[u8], now: std::time::Instant) -> Option<Vec<u8>> {
         let (answer, inserted, ttl) = self.entries.get(key)?;
-        if now.saturating_duration_since(*inserted) < *ttl {
-            Some(answer.clone())
-        } else {
-            None
+        let elapsed = now.saturating_duration_since(*inserted);
+        if elapsed >= *ttl {
+            return None;
         }
+        let mut copy = answer.clone();
+        visit_ttls(answer, |pos, original| {
+            let remaining = original.saturating_sub(elapsed.as_secs() as u32);
+            copy[pos..pos + 4].copy_from_slice(&remaining.to_be_bytes());
+        })?;
+        Some(copy)
     }
 
-    /// Store an answer for its TTL (clamped to 1–3600 s, 60 s when no TTL is readable).
     pub fn insert(&mut self, key: Vec<u8>, answer: Vec<u8>, now: std::time::Instant) {
-        let ttl = dns_answer_ttl(&answer).map_or(std::time::Duration::from_secs(60), |secs| {
-            std::time::Duration::from_secs(u64::from(secs.clamp(1, 3600)))
-        });
+        let Some(seconds) = dns_answer_ttl(&answer) else {
+            return;
+        };
+        if seconds == 0
+            || answer[2] & 2 != 0
+            || answer[3] & 15 != 0
+            || dns_question_key(&answer).as_ref() != Some(&key)
+        {
+            return;
+        }
+        let ttl = std::time::Duration::from_secs(u64::from(seconds.min(3600)));
+        if self.entries.len() >= 1024 {
+            self.entries
+                .retain(|_, (_, start, limit)| now.saturating_duration_since(*start) < *limit);
+            if self.entries.len() >= 1024 {
+                return;
+            }
+        }
         self.entries.insert(key, (answer, now, ttl));
     }
 }
@@ -250,7 +318,7 @@ pub fn dns_question_key(query: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let qdcount = u16::from_be_bytes([query[4], query[5]]);
-    if qdcount == 0 {
+    if qdcount != 1 {
         return None;
     }
     let mut pos = 12usize;
@@ -278,6 +346,10 @@ pub fn dns_question_key(query: &[u8]) -> Option<Vec<u8>> {
 /// Smallest TTL among the answer records of a DNS reply, if readable.
 #[must_use]
 pub fn dns_answer_ttl(answer: &[u8]) -> Option<u32> {
+    visit_ttls(answer, |_, _| {})
+}
+
+fn visit_ttls(answer: &[u8], mut visit: impl FnMut(usize, u32)) -> Option<u32> {
     if answer.len() < 12 {
         return None;
     }
@@ -300,7 +372,12 @@ pub fn dns_answer_ttl(answer: &[u8]) -> Option<u32> {
         pos += 4;
     }
     let mut min_ttl: Option<u32> = None;
-    for _ in 0..ancount {
+    let extra = usize::from(u16::from_be_bytes([answer[8], answer[9]]))
+        + usize::from(u16::from_be_bytes([answer[10], answer[11]]));
+    if ancount == 0 {
+        return None;
+    }
+    for _ in 0..ancount + extra {
         // NAME
         loop {
             let len = *answer.get(pos)? as usize;
@@ -323,7 +400,13 @@ pub fn dns_answer_ttl(answer: &[u8]) -> Option<u32> {
             *answer.get(pos + 7)?,
         ]);
         let rdlength = u16::from_be_bytes([*answer.get(pos + 8)?, *answer.get(pos + 9)?]) as usize;
+        if rtype != 41 {
+            visit(pos + 4, ttl);
+        }
         pos += 10 + rdlength;
+        if pos > answer.len() {
+            return None;
+        }
         if rtype != 41 {
             min_ttl = Some(min_ttl.map_or(ttl, |current| current.min(ttl)));
         }
@@ -399,65 +482,101 @@ pub fn parse_dns_packet_v6(packet: &[u8]) -> Option<DnsRequest> {
     })
 }
 
+async fn answer_dns(
+    request: DnsRequest,
+    cache: Arc<Mutex<DnsCache>>,
+    tx: InjectSender,
+    tunnel: Arc<Tunnel>,
+) {
+    // Only cache standard recursive questions without EDNS options.
+    let key = dns_question_key(&request.query).filter(|k| {
+        request.query[2..4] == [1, 0]
+            && request.query.len() == 12 + k.len()
+            && request.query[6..12] == [0; 6]
+    });
+    let cached = key.as_deref().and_then(|k| {
+        cache
+            .lock()
+            .expect("dns cache")
+            .get(k, std::time::Instant::now())
+    });
+    let answer = if let Some(hit) = cached {
+        rebind_answer(&request.query, hit)
+    } else {
+        match tunnel.resolve(&request.query).await {
+            Ok(answer) => {
+                if let Some(k) = key {
+                    cache.lock().expect("dns cache").insert(
+                        k,
+                        answer.clone(),
+                        std::time::Instant::now(),
+                    );
+                }
+                answer
+            }
+            Err(_) => match servfail_for(&request.query) {
+                Some(a) => a,
+                None => return,
+            },
+        }
+    };
+    let reply = if request.packet.first().is_some_and(|b| b >> 4 == 6) {
+        build_udp_reply_v6(&request.packet, &answer)
+    } else {
+        build_udp_reply(&request.packet, &answer)
+    };
+    if let Some(reply) = reply {
+        let _ = tx.send(reply).await;
+    }
+}
+
 /// Run the bridge: accept rewritten TCP connections on the listeners, answer DNS requests.
 pub async fn run(
     listeners: Vec<TcpListener>,
     tunnel: Arc<Tunnel>,
     ports: Arc<PortMap>,
-    mut dns_rx: mpsc::UnboundedReceiver<DnsRequest>,
+    mut dns_rx: mpsc::Receiver<DnsRequest>,
     inject_tx: InjectSender,
 ) {
     let dns_tunnel = Arc::clone(&tunnel);
-    tokio::spawn(async move {
-        let mut cache = DnsCache::new();
-        while let Some(request) = dns_rx.recv().await {
-            let key = dns_question_key(&request.query);
-            let now = std::time::Instant::now();
-            let answer = match key.as_deref().and_then(|k| cache.get(k, now)) {
-                Some(cached) => rebind_answer(&request.query, cached),
-                None => match dns_tunnel.resolve(&request.query).await {
-                    Ok(answer) => {
-                        if let Some(k) = key {
-                            cache.insert(k, answer.clone(), now);
-                        }
-                        answer
-                    }
-                    Err(_) => match servfail_for(&request.query) {
-                        Some(failure) => failure,
-                        None => continue,
-                    },
-                },
-            };
-            let reply = if request.packet.first().is_some_and(|byte| byte >> 4 == 6) {
-                build_udp_reply_v6(&request.packet, &answer)
-            } else {
-                build_udp_reply(&request.packet, &answer)
-            };
-            if let Some(reply) = reply {
-                let _ = inject_tx.send(reply);
+    let mut set = tokio::task::JoinSet::new();
+    set.spawn(async move {
+        let cache = Arc::new(Mutex::new(DnsCache::new()));
+        let mut work=tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                result = work.join_next(), if !work.is_empty() => {
+                    if result.is_some_and(|r| r.is_err()) { break; }
+                }
+                req = dns_rx.recv(), if work.len() < 32 => {
+                    let Some(request) = req else { break };
+                    work.spawn(answer_dns(request, Arc::clone(&cache), inject_tx.clone(), Arc::clone(&dns_tunnel)));
+                }
             }
         }
     });
-    // One accept loop per listener (IPv4 and IPv6); JoinSet aborts them when the
-    // bridge task is aborted or dropped.
-    let mut set = tokio::task::JoinSet::new();
     for listener in listeners {
         let tunnel = Arc::clone(&tunnel);
         let ports = Arc::clone(&ports);
         set.spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
-                let Ok((stream, peer)) = listener.accept().await else {
+                let accepted = tokio::select! {
+                    _=connections.join_next(),if !connections.is_empty()=>continue,
+                    result=listener.accept()=>result,
+                };
+                let Ok((stream, peer)) = accepted else {
                     break;
                 };
                 let tunnel = Arc::clone(&tunnel);
                 let ports = Arc::clone(&ports);
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     handle_connection(stream, peer, tunnel, ports).await;
                 });
             }
         });
     }
-    while set.join_next().await.is_some() {}
+    let _ = set.join_next().await;
 }
 
 async fn handle_connection(
@@ -466,7 +585,7 @@ async fn handle_connection(
     tunnel: Arc<Tunnel>,
     ports: Arc<PortMap>,
 ) {
-    let Some(target) = ports.get(peer.port()) else {
+    let Some(target) = ports.accept(peer) else {
         return;
     };
     let _ = stream.set_nodelay(true);
@@ -476,13 +595,18 @@ async fn handle_connection(
     };
     let (mut reader, mut writer) = stream.into_split();
     let mut buf = vec![0u8; 16_384];
+    let mut reading = true;
     loop {
         tokio::select! {
-            read = reader.read(&mut buf) => {
+            read = reader.read(&mut buf), if reading => {
                 match read {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        reading=false;
+                        handle.finish_writing().await;
+                    }
+                    Err(_) => break,
                     Ok(read) => {
-                        if handle.send(&buf[..read]).is_err() {
+                        if handle.send(&buf[..read]).await.is_err() {
                             break;
                         }
                     }
@@ -539,6 +663,30 @@ mod tests {
         packet.extend_from_slice(&udp);
         packet.extend_from_slice(&query);
         packet
+    }
+
+    #[test]
+    fn same_port_flows_keep_separate_return_paths() {
+        let ports = PortMap::new();
+        let src = SocketAddr::from(([10, 0, 0, 1], 50000));
+        let a = Target {
+            host: "192.0.2.1".into(),
+            port: 443,
+        };
+        let b = Target {
+            host: "192.0.2.2".into(),
+            port: 443,
+        };
+        let one = ports.register(src, a.clone()).unwrap();
+        let two = ports.register(src, b.clone()).unwrap();
+        assert_ne!(one, two);
+        assert_eq!(ports.register(src, b.clone()), Some(two));
+        assert_eq!(ports.original(two), Some((50000, b)));
+        assert_eq!(ports.accept(src), Some(a));
+        assert!(ports.accept(src).is_none());
+        ports.remove(one);
+        ports.remove(two);
+        assert!(ports.is_empty());
     }
 
     #[test]
@@ -644,8 +792,16 @@ mod tests {
         answer.extend_from_slice(&query[12..]);
         answer.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
         assert_eq!(dns_answer_ttl(&answer), Some(30));
+        let mut zero = answer.clone();
+        zero[query.len() + 6..query.len() + 10].fill(0);
+        cache.insert(key.clone(), zero, now);
+        assert!(cache.get(&key, now).is_none());
         cache.insert(key.clone(), answer.clone(), now);
         assert_eq!(cache.get(&key, now), Some(answer));
+        let hit = cache
+            .get(&key, now + std::time::Duration::from_secs(20))
+            .unwrap();
+        assert_eq!(dns_answer_ttl(&hit), Some(10));
         assert_eq!(
             cache.get(&key, now + std::time::Duration::from_secs(31)),
             None

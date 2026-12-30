@@ -13,7 +13,7 @@ use perde_core::PROTOCOL_VERSION;
 use perde_core::frame::{Frame, FrameKind, parse_open_payload};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -145,8 +145,6 @@ async fn recv_frames(socket: &mut WebSocket) -> Option<Result<Frame, ()>> {
     }
 }
 
-type Streams = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
-
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let nonce = auth::new_nonce();
     if !send_frame(&mut socket, FrameKind::Challenge, 0, nonce.to_vec()).await {
@@ -171,197 +169,175 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         return;
     }
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let streams: Streams = Arc::new(Mutex::new(HashMap::new()));
-
+    // Only this loop writes the WebSocket. An outstanding dial reserves its id
+    // but never blocks unrelated streams. Dropping the set cancels every worker.
+    let (out, mut replies) = mpsc::channel::<Frame>(128);
+    let mut streams = HashMap::<u32, Option<mpsc::Sender<Vec<u8>>>>::new();
+    let mut workers = tokio::task::JoinSet::new();
+    let dns_slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
         tokio::select! {
+            result = workers.join_next(), if !workers.is_empty() => {
+                if result.is_some_and(|r| r.is_err()) { break; }
+            }
             incoming = recv_frames(&mut socket) => {
-                let Some(Ok(frame)) = incoming else {
-                    break;
-                };
+                let Some(Ok(frame)) = incoming else { break };
+                let id = frame.stream_id;
                 match frame.kind {
                     FrameKind::Open => {
-                        if !handle_open(&frame, &mut socket, &state, &streams, &out_tx).await {
-                            break;
+                        let error = if id == 0 {
+                            Some("stream id 0")
+                        } else if streams.contains_key(&id) {
+                            Some("duplicate stream")
+                        } else if streams.len() >= 512 {
+                            Some("too many streams")
+                        } else {
+                            None
+                        };
+                        if let Some(msg) = error {
+                            if !send_frame(&mut socket, FrameKind::OpenError, id, msg.as_bytes().to_vec()).await {
+                                break;
+                            }
+                            continue;
                         }
+                        let (tx, rx) = mpsc::channel(32);
+                        streams.insert(id, Some(tx));
+                        workers.spawn(run_stream(frame, state.clone(), rx, out.clone()));
                     }
                     FrameKind::Data => {
-                        if let Some(sender) = streams.lock().expect("streams lock").get(&frame.stream_id).cloned()
-                            && sender.send(frame.payload).is_err()
+                        if let Some(slot) = streams.get_mut(&id)
+                            && slot.as_ref().is_some_and(|tx| tx.try_send(frame.payload).is_err())
                         {
-                            streams.lock().expect("streams lock").remove(&frame.stream_id);
+                            // Reserve the id until the worker acknowledges termination.
+                            *slot = None;
                         }
                     }
                     FrameKind::Close => {
-                        streams.lock().expect("streams lock").remove(&frame.stream_id);
+                        if let Some(slot) = streams.get_mut(&id) {
+                            *slot = None;
+                        }
                     }
                     FrameKind::DnsQuery => {
-                        let out = out_tx.clone();
+                        let Ok(slot) = Arc::clone(&dns_slots).try_acquire_owned() else {
+                            if !send_frame(&mut socket, FrameKind::DnsResponse, id, vec![]).await {
+                                break;
+                            }
+                            continue;
+                        };
                         let upstream = state.config.dns_upstream;
-                        let dns_timeout = state.config.dns_timeout;
-                        let stream_id = frame.stream_id;
-                        tokio::spawn(async move {
-                            let answer = relay::resolve_dns(&frame.payload, upstream, dns_timeout)
-                                .await
-                                .unwrap_or_default();
-                            send_encoded(&out, FrameKind::DnsResponse, stream_id, answer);
+                        let timeout = state.config.dns_timeout;
+                        let tx = out.clone();
+                        workers.spawn(async move {
+                            let _slot = slot;
+                            let reply = relay::resolve_dns(&frame.payload, upstream, timeout)
+                                .await.unwrap_or_default();
+                            let _ = tx.send(Frame::new(FrameKind::DnsResponse, id, reply)).await;
                         });
                     }
                     FrameKind::Pad => {}
                     _ => break,
                 }
             }
-            outbound = out_rx.recv() => {
-                match outbound {
-                    Some(bytes) => {
-                        if socket.send(Message::Binary(Bytes::from(bytes))).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
+            Some(reply) = replies.recv() => {
+                let id = reply.stream_id;
+                if matches!(reply.kind, FrameKind::OpenError | FrameKind::Close) {
+                    streams.remove(&id);
                 }
+                if !send_frame(&mut socket, reply.kind, id, reply.payload).await { break; }
             }
         }
     }
-    streams.lock().expect("streams lock").clear();
 }
 
-fn send_encoded(
-    out: &mpsc::UnboundedSender<Vec<u8>>,
-    kind: FrameKind,
-    stream_id: u32,
-    payload: Vec<u8>,
-) {
-    if let Ok(bytes) = (Frame::new(kind, stream_id, payload)).encode() {
-        let _ = out.send(bytes);
+async fn connect_target(payload: &[u8], config: &RelayConfig) -> Result<TcpStream, &'static str> {
+    let (host, port) = parse_open_payload(payload).map_err(|_| "bad open payload")?;
+    if !config.allowed_ports.contains(&port) {
+        return Err("port not allowed");
     }
-}
-
-async fn handle_open(
-    frame: &Frame,
-    socket: &mut WebSocket,
-    state: &AppState,
-    streams: &Streams,
-    out_tx: &mpsc::UnboundedSender<Vec<u8>>,
-) -> bool {
-    let stream_id = frame.stream_id;
-    if streams.lock().expect("streams lock").len() >= 512 {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"too many streams".to_vec(),
-        )
-        .await;
-    }
-    if stream_id == 0 {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"stream id 0".to_vec(),
-        )
-        .await;
-    }
-    if streams
-        .lock()
-        .expect("streams lock")
-        .contains_key(&stream_id)
-    {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"duplicate stream".to_vec(),
-        )
-        .await;
-    }
-    let Ok((host, port)) = parse_open_payload(&frame.payload) else {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"bad open payload".to_vec(),
-        )
-        .await;
-    };
-    if !state.config.allowed_ports.contains(&port) {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"port not allowed".to_vec(),
-        )
-        .await;
-    }
-    let Ok(ips) = relay::resolve_target(&host, port).await else {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"resolve failed".to_vec(),
-        )
-        .await;
-    };
-    let target = if state.config.allow_private_targets {
-        ips.first().copied()
+    let target = if port == 53 {
+        // TCP fallback must reach the same configured resolver as UDP, even
+        // when the original query was addressed to the local router.
+        config.dns_upstream
     } else {
-        ips.iter().copied().find(|ip| !relay::is_blocked_ip(*ip))
+        let ips = relay::resolve_target(&host, port)
+            .await
+            .map_err(|_| "resolve failed")?;
+        let ip = ips
+            .into_iter()
+            .find(|ip| config.allow_private_targets || !relay::is_blocked_ip(*ip))
+            .ok_or("address not allowed")?;
+        SocketAddr::new(ip, port)
     };
-    let Some(ip) = target else {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"address not allowed".to_vec(),
-        )
-        .await;
-    };
-    let connect = tokio::time::timeout(
+    TcpStream::connect(target)
+        .await
+        .map_err(|_| "connect failed")
+}
+
+async fn run_stream(
+    open: Frame,
+    state: AppState,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    out: mpsc::Sender<Frame>,
+) {
+    let id = open.stream_id;
+    let dial = tokio::time::timeout(
         Duration::from_secs(10),
-        TcpStream::connect(SocketAddr::new(ip, port)),
-    )
-    .await;
-    let Ok(Ok(stream)) = connect else {
-        return send_frame(
-            socket,
-            FrameKind::OpenError,
-            stream_id,
-            b"connect failed".to_vec(),
-        )
-        .await;
+        connect_target(&open.payload, &state.config),
+    );
+    let result = tokio::select! {
+        result=dial=>result.unwrap_or(Err("connect failed")),
+        _=input.recv()=>{let _=out.send(Frame::new(FrameKind::Close,id,vec![])).await;return;}
+    };
+    let stream = match result {
+        Ok(stream) => stream,
+        Err(reason) => {
+            let _ = out
+                .send(Frame::new(
+                    FrameKind::OpenError,
+                    id,
+                    reason.as_bytes().to_vec(),
+                ))
+                .await;
+            return;
+        }
     };
     let _ = stream.set_nodelay(true);
-    let (mut read_half, mut write_half) = stream.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    streams.lock().expect("streams lock").insert(stream_id, tx);
-    if !send_frame(socket, FrameKind::OpenOk, stream_id, Vec::new()).await {
-        return false;
+    if out
+        .send(Frame::new(FrameKind::OpenOk, id, vec![]))
+        .await
+        .is_err()
+    {
+        return;
     }
-    tokio::spawn(async move {
-        while let Some(chunk) = rx.recv().await {
-            if write_half.write_all(&chunk).await.is_err() {
+    let (mut reader, mut writer) = stream.into_split();
+    let receive = async {
+        let mut buf = vec![0; 32768];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0
+                || out
+                    .send(Frame::new(FrameKind::Data, id, buf[..n].to_vec()))
+                    .await
+                    .is_err()
+            {
                 break;
             }
         }
-        let _ = write_half.shutdown().await;
-    });
-    let out = out_tx.clone();
-    let streams_for_reader = Arc::clone(streams);
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 32_768];
-        loop {
-            match read_half.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => send_encoded(&out, FrameKind::Data, stream_id, buf[..read].to_vec()),
+    };
+    let send = async {
+        while let Some(data) = input.recv().await {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(30), writer.write_all(&data)).await,
+                Ok(Ok(()))
+            ) {
+                return;
             }
         }
-        send_encoded(&out, FrameKind::Close, stream_id, Vec::new());
-        streams_for_reader
-            .lock()
-            .expect("streams lock")
-            .remove(&stream_id);
-    });
-    true
+        let _ = writer.shutdown().await;
+    };
+    tokio::pin!(receive);
+    tokio::select! {
+        ()=&mut receive=>{},
+        ()=send=>{let _=tokio::time::timeout(Duration::from_secs(5),receive).await;}
+    }
+    let _ = out.send(Frame::new(FrameKind::Close, id, vec![])).await;
 }

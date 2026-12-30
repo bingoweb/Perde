@@ -194,11 +194,11 @@ enum Command {
 
 type OpenWaiters = Mutex<HashMap<u32, oneshot::Sender<Result<(), String>>>>;
 type DnsWaiters = Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>;
-type StreamSenders = Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>;
+type StreamSenders = Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>;
 
 /// One authenticated tunnel to the relay.
 pub struct Tunnel {
-    cmd_tx: mpsc::UnboundedSender<Command>,
+    cmd_tx: mpsc::Sender<Command>,
     streams: Arc<StreamSenders>,
     open_waiters: Arc<OpenWaiters>,
     dns_waiters: Arc<DnsWaiters>,
@@ -314,7 +314,9 @@ impl Tunnel {
         if self.closed.load(Ordering::Relaxed) {
             return Err(TunnelError::Closed);
         }
-        self.cmd_tx.send(command).map_err(|_| TunnelError::Closed)
+        self.cmd_tx
+            .try_send(command)
+            .map_err(|_| TunnelError::Closed)
     }
 
     fn next_stream_id(&self) -> u32 {
@@ -334,7 +336,7 @@ impl Tunnel {
             .lock()
             .expect("open waiters lock")
             .insert(stream_id, wait_tx);
-        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let (data_tx, data_rx) = mpsc::channel(64);
         self.streams
             .lock()
             .expect("streams lock")
@@ -360,6 +362,11 @@ impl Tunnel {
                 .lock()
                 .expect("streams lock")
                 .remove(&stream_id);
+            let _ = self.cmd_tx.try_send(Command::Frame(Frame::new(
+                FrameKind::Close,
+                stream_id,
+                vec![],
+            )));
             return Err(TunnelError::Timeout("open"));
         };
         match result {
@@ -369,6 +376,7 @@ impl Tunnel {
                 data_rx,
                 counters: Arc::clone(&self.counters),
                 data_frames: AtomicU32::new(0),
+                write_closed: false,
             }),
             Err(reason) => {
                 self.streams
@@ -420,7 +428,7 @@ impl Tunnel {
     /// Close the tunnel and stop its tasks.
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::Relaxed) {
-            let _ = self.cmd_tx.send(Command::Shutdown);
+            let _ = self.cmd_tx.try_send(Command::Shutdown);
         }
     }
 }
@@ -435,10 +443,11 @@ impl Drop for Tunnel {
 #[derive(Debug)]
 pub struct TcpStreamHandle {
     stream_id: u32,
-    cmd_tx: mpsc::UnboundedSender<Command>,
-    data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    cmd_tx: mpsc::Sender<Command>,
+    data_rx: mpsc::Receiver<Vec<u8>>,
     counters: Arc<Counters>,
     data_frames: AtomicU32,
+    write_closed: bool,
 }
 
 impl TcpStreamHandle {
@@ -451,7 +460,10 @@ impl TcpStreamHandle {
     /// Send bytes to the target, chunked into Data frames of at most 32 768 bytes.
     /// Each Data frame gets 0–32 bytes of random padding; after every 8 Data
     /// frames a Pad frame of 16–64 random bytes follows.
-    pub fn send(&self, data: &[u8]) -> Result<(), TunnelError> {
+    pub async fn send(&self, data: &[u8]) -> Result<(), TunnelError> {
+        if self.write_closed {
+            return Err(TunnelError::Closed);
+        }
         for chunk in data.chunks(CHUNK_SIZE) {
             let padding_len = random_range(0, MAX_DATA_PADDING);
             let mut frame = Frame::new(FrameKind::Data, self.stream_id, chunk.to_vec());
@@ -465,6 +477,7 @@ impl TcpStreamHandle {
             self.counters.frames_sent.fetch_add(1, Ordering::Relaxed);
             self.cmd_tx
                 .send(Command::Frame(frame))
+                .await
                 .map_err(|_| TunnelError::Closed)?;
             let count = self.data_frames.fetch_add(1, Ordering::Relaxed) + 1;
             if count.is_multiple_of(PAD_EVERY) {
@@ -477,6 +490,7 @@ impl TcpStreamHandle {
                 self.counters.frames_sent.fetch_add(1, Ordering::Relaxed);
                 self.cmd_tx
                     .send(Command::Frame(pad))
+                    .await
                     .map_err(|_| TunnelError::Closed)?;
             }
         }
@@ -490,11 +504,22 @@ impl TcpStreamHandle {
 
     /// Close the stream on the relay.
     pub async fn close(mut self) {
-        self.send_close();
+        self.finish_writing().await;
+    }
+
+    pub async fn finish_writing(&mut self) {
+        if !self.write_closed {
+            let frame = Frame::new(FrameKind::Close, self.stream_id, vec![]);
+            let _ = self.cmd_tx.send(Command::Frame(frame)).await;
+            self.write_closed = true;
+        }
     }
 
     fn send_close(&mut self) {
-        let _ = self.cmd_tx.send(Command::Frame(Frame::new(
+        if self.write_closed {
+            return;
+        }
+        let _ = self.cmd_tx.try_send(Command::Frame(Frame::new(
             FrameKind::Close,
             self.stream_id,
             Vec::new(),
@@ -571,17 +596,38 @@ where
     }
 
     let counters = Arc::new(Counters::new());
+    let closed = Arc::new(AtomicBool::new(false));
+    let writer_closed = Arc::clone(&closed);
     let (mut sink, mut source) = ws.split();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(256);
 
     tokio::spawn(async move {
-        while let Some(command) = cmd_rx.recv().await {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+        heartbeat.tick().await;
+        loop {
+            if writer_closed.load(Ordering::Acquire) {
+                break;
+            }
+            let command = tokio::select! {
+                Some(cmd)=cmd_rx.recv()=>cmd,
+                _=heartbeat.tick()=>{
+                    if !matches!(tokio::time::timeout(CONNECT_TIMEOUT,sink.send(Message::Ping(Default::default()))).await,Ok(Ok(()))){break;}
+                    continue;
+                }
+            };
             match command {
                 Command::Frame(frame) => {
                     let Ok(bytes) = frame.encode() else {
                         continue;
                     };
-                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(
+                            CONNECT_TIMEOUT,
+                            sink.send(Message::Binary(bytes.into()))
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
@@ -591,12 +637,13 @@ where
                 }
             }
         }
+        writer_closed.store(true, Ordering::Release);
     });
 
     let streams: Arc<StreamSenders> = Arc::new(Mutex::new(HashMap::new()));
     let open_waiters: Arc<OpenWaiters> = Arc::new(Mutex::new(HashMap::new()));
     let dns_waiters: Arc<DnsWaiters> = Arc::new(Mutex::new(HashMap::new()));
-    let closed = Arc::new(AtomicBool::new(false));
+
     let reader = (
         Arc::clone(&streams),
         Arc::clone(&open_waiters),
@@ -606,7 +653,9 @@ where
     );
     tokio::spawn(async move {
         let (streams, open_waiters, dns_waiters, closed, counters) = reader;
-        while let Some(message) = source.next().await {
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_secs(65), source.next()).await
+        {
             let Ok(message) = message else {
                 break;
             };
@@ -644,10 +693,12 @@ where
                     }
                 }
                 FrameKind::Data => {
-                    if let Some(sender) =
-                        streams.lock().expect("streams lock").get(&frame.stream_id)
+                    let mut active = streams.lock().expect("streams lock");
+                    if active
+                        .get(&frame.stream_id)
+                        .is_some_and(|s| s.try_send(frame.payload).is_err())
                     {
-                        let _ = sender.send(frame.payload);
+                        active.remove(&frame.stream_id);
                     }
                 }
                 FrameKind::Close => {
@@ -691,6 +742,21 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn explicit_close_only_sends_one_frame() {
+        let (cmd_tx, mut rx) = mpsc::channel(64);
+        let handle = TcpStreamHandle {
+            stream_id: 1,
+            cmd_tx,
+            data_rx: mpsc::channel(64).1,
+            counters: Arc::new(Counters::new()),
+            data_frames: AtomicU32::new(0),
+            write_closed: false,
+        };
+        handle.close().await;
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_none());
+    }
     use super::*;
     use perde_core::MAX_PAYLOAD;
     use perde_core::frame::parse_open_payload;
@@ -847,6 +913,65 @@ mod tests {
         ));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn failed_capture_never_reports_connected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let addr = rt.block_on(fake_relay("local"));
+        let mut app = crate::app::App::new(crate::config::Config {
+            server_url: format!("ws://{addr}/tunnel"),
+            token: "local".into(),
+            auto_start: false,
+            kill_switch: false,
+        });
+        app.connect();
+        for _ in 0..200 {
+            if app.poll() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.state(), crate::model::ConnectionState::Error);
+        assert_eq!(app.detail_line(), crate::text::ERROR_CAPTURE);
+        assert!(app.tunnel().is_none());
+        app.shutdown();
+    }
+
+    #[tokio::test]
+    async fn idle_bridge_abort_releases_dns_and_listener() {
+        let addr = fake_relay("local").await;
+        let tunnel = Arc::new(
+            Tunnel::connect(&format!("ws://{addr}/tunnel"), "local")
+                .await
+                .unwrap(),
+        );
+        for _ in 0..100 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bound = listener.local_addr().unwrap();
+            let (dns, rx) = mpsc::channel(1);
+            let (tx, mut injection) = mpsc::channel(1);
+            let bridge = tokio::spawn(crate::bridge::run(
+                vec![listener],
+                Arc::clone(&tunnel),
+                Arc::default(),
+                rx,
+                tx,
+            ));
+            tokio::task::yield_now().await;
+            bridge.abort();
+            let _ = bridge.await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                dns.closed().await;
+                assert!(injection.recv().await.is_none());
+                while TcpListener::bind(bound).await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("bridge did not release resources");
+        }
+    }
+
     #[tokio::test]
     async fn handshake_with_right_token_succeeds() {
         let addr = fake_relay("dogru-anahtar").await;
@@ -871,7 +996,7 @@ mod tests {
             .expect("connect");
         let mut handle = tunnel.open_tcp("example.com", 80).await.expect("open");
         assert_eq!(handle.stream_id(), 1);
-        handle.send(b"merhaba").unwrap();
+        handle.send(b"merhaba").await.unwrap();
         assert_eq!(handle.recv().await, Some(b"merhaba".to_vec()));
         handle.close().await;
     }
@@ -922,7 +1047,7 @@ mod tests {
             .expect("connect");
         let mut handle = tunnel.open_tcp("chunk.example", 80).await.expect("open");
         let big = vec![7u8; CHUNK_SIZE + 10];
-        handle.send(&big).unwrap();
+        handle.send(&big).await.unwrap();
         let mut received = Vec::new();
         while received.len() < big.len() {
             let chunk = handle.recv().await.expect("chunk");
@@ -965,7 +1090,7 @@ mod tests {
             .expect("connect");
         let mut handle = tunnel.open_tcp("pad.example", 80).await.expect("open");
         for _ in 0..8 {
-            handle.send(b"x").unwrap();
+            handle.send(b"x").await.unwrap();
         }
         let mut received = 0;
         while received < 8 {
@@ -987,7 +1112,7 @@ mod tests {
             .await
             .expect("connect");
         let mut handle = tunnel.open_tcp("s.example", 80).await.expect("open");
-        handle.send(b"merhaba").unwrap();
+        handle.send(b"merhaba").await.unwrap();
         assert_eq!(handle.recv().await, Some(b"merhaba".to_vec()));
         let stats = tunnel.stats();
         assert!(stats.frames_received >= 2);

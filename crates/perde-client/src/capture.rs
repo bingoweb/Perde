@@ -17,7 +17,7 @@ pub fn outbound_filter(exclude_local_port: u16) -> String {
         FILTER.to_owned()
     } else {
         // WinDivert rejects `not (...)` around a field comparison; `!=` works.
-        format!("{FILTER} and (tcp.SrcPort != {exclude_local_port})")
+        format!("{FILTER} and (udp or tcp.SrcPort != {exclude_local_port})")
     }
 }
 
@@ -147,12 +147,13 @@ pub fn handle_return_ipv4(packet: &mut [u8], bridge_port: u16, ports: &PortMap) 
     if source_port != bridge_port {
         return false;
     }
-    let Some(target) = ports.get(dest_port) else {
+    let Some((original, target)) = ports.original(dest_port) else {
         return false;
     };
     let Ok(ip) = target.host.parse::<Ipv4Addr>() else {
         return false;
     };
+    packet[ihl + 2..ihl + 4].copy_from_slice(&original.to_be_bytes());
     packet[12..16].copy_from_slice(&ip.octets());
     packet[ihl..ihl + 2].copy_from_slice(&target.port.to_be_bytes());
     refresh_ipv4_and_transport(packet, ihl, 6);
@@ -239,12 +240,13 @@ pub fn handle_return_ipv6(packet: &mut [u8], bridge_port: u16, ports: &PortMap) 
     if source_port != bridge_port {
         return false;
     }
-    let Some(target) = ports.get(dest_port) else {
+    let Some((original, target)) = ports.original(dest_port) else {
         return false;
     };
     let Ok(ip) = target.host.parse::<Ipv6Addr>() else {
         return false;
     };
+    packet[42..44].copy_from_slice(&original.to_be_bytes());
     packet[8..24].copy_from_slice(&ip.octets());
     packet[40..42].copy_from_slice(&target.port.to_be_bytes());
     refresh_ipv6_transport(packet, 6);
@@ -263,8 +265,8 @@ impl Capture {
         bridge_port: u16,
         exclude_local_port: u16,
         ports: Arc<PortMap>,
-        dns_tx: tokio::sync::mpsc::UnboundedSender<DnsRequest>,
-        inject_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        dns_tx: tokio::sync::mpsc::Sender<DnsRequest>,
+        inject_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> Result<Self, String> {
         #[cfg(windows)]
         {
@@ -280,6 +282,17 @@ impl Capture {
     }
 
     /// Stop capturing and release the WinDivert handles.
+    pub fn is_finished(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.is_finished()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn stop(&mut self) {
         #[cfg(windows)]
         self.inner.stop();
@@ -296,70 +309,74 @@ mod win {
     use std::sync::Arc;
     use std::thread::JoinHandle;
     use tokio::sync::mpsc;
-    use windivert::address::WinDivertAddress;
-    use windivert::packet::WinDivertPacket;
-    use windivert::prelude::{
-        CloseAction, NetworkLayer, WinDivert, WinDivertFlags, WinDivertShutdownMode,
-    };
+    use windivert_sys::{self as sys, address::WINDIVERT_ADDRESS as Address};
+    use windows::Win32::Foundation::HANDLE;
 
-    /// WinDivert documents its handle as safe to share between threads; this wrapper
-    /// exposes that through `Arc` while keeping shutdown/close (`&mut self`) callable.
-    struct SharedHandle(*mut WinDivert<NetworkLayer>);
-
-    // SAFETY: WinDivertSend/WinDivertRecv/WinDivertShutdown are thread-safe on one handle.
-    unsafe impl Send for SharedHandle {}
-    unsafe impl Sync for SharedHandle {}
-
+    // The native handle supports concurrent send, receive and shutdown.
+    // Only the last Arc closes it, after all calls have returned.
+    struct SharedHandle(HANDLE);
     impl SharedHandle {
         fn new(filter: &str) -> Result<Self, String> {
-            let handle = WinDivert::network(filter, 0, WinDivertFlags::new())
-                .map_err(|err| format!("WinDivert open failed: {err}"))?;
-            Ok(Self(Box::into_raw(Box::new(handle))))
+            let filter = std::ffi::CString::new(filter).map_err(|e| e.to_string())?;
+            // SAFETY: filter stays alive for the call and has a terminating NUL.
+            let handle = unsafe {
+                sys::WinDivertOpen(
+                    filter.as_ptr(),
+                    sys::WinDivertLayer::Network,
+                    0,
+                    sys::WinDivertFlags::new(),
+                )
+            };
+            if handle.is_invalid() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            Ok(Self(handle))
         }
 
-        fn recv(&self, buffer: &mut [u8]) -> Option<(Vec<u8>, WinDivertAddress<NetworkLayer>)> {
-            // SAFETY: the pointer comes from Box::into_raw and lives as long as the Arc.
-            let packet = unsafe { (*self.0).recv(Some(buffer)).ok()? };
-            Some((packet.data.to_vec(), packet.address.clone()))
+        fn recv(&self, buffer: &mut [u8]) -> Option<(Vec<u8>, Address)> {
+            let mut address = Address::default();
+            let mut len = 0;
+            // SAFETY: all outputs are exclusive and the buffer length is exact.
+            let ok = unsafe {
+                sys::WinDivertRecv(
+                    self.0,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len().try_into().ok()?,
+                    &mut len,
+                    &mut address,
+                )
+            };
+            if !ok.as_bool() {
+                return None;
+            }
+            Some((buffer.get(..len as usize)?.to_vec(), address))
         }
 
-        /// Re-inject with the packet's own address: the interface index and direction
-        /// flags are required for Windows to deliver the packet to the right stack.
-        fn send(&self, data: Vec<u8>, address: &WinDivertAddress<NetworkLayer>) {
-            #[allow(unsafe_code)]
-            let mut packet = unsafe { WinDivertPacket::<NetworkLayer>::new(data) };
-            packet.address = address.clone();
-            let _ = unsafe { (*self.0).send(&packet) };
-        }
-
-        /// Inject a brand-new inbound packet (a DNS reply) on the outbound handle.
-        fn send_new_inbound(&self, data: Vec<u8>) {
-            #[allow(unsafe_code)]
-            let mut packet = unsafe { WinDivertPacket::<NetworkLayer>::new(data) };
-            #[allow(unsafe_code)]
-            let mut address = unsafe { WinDivertAddress::<NetworkLayer>::new() };
-            address.set_outbound(false);
-            packet.address = address;
-            let _ = unsafe { (*self.0).send(&packet) };
-        }
-
-        fn shutdown_and_close(&self) {
-            // SAFETY: the raw handle is valid for the lifetime of the SharedHandle;
-            // shutdown/close run while worker threads are blocked in recv, which is
-            // why the threads hold Arc clones and get_mut cannot be used.
+        fn send(&self, data: Vec<u8>, address: &Address) {
+            // SAFETY: synchronous call borrows both buffers until it returns.
             unsafe {
-                let handle = &mut *self.0;
-                let _ = handle.shutdown(WinDivertShutdownMode::Both);
-                let _ = handle.close(CloseAction::Nothing);
+                let _ = sys::WinDivertSend(
+                    self.0,
+                    data.as_ptr().cast(),
+                    data.len() as u32,
+                    std::ptr::null_mut(),
+                    address,
+                );
+            }
+        }
+
+        fn shutdown(&self) {
+            // SAFETY: shutdown wakes receivers without closing their handle.
+            unsafe {
+                let _ = sys::WinDivertShutdown(self.0, sys::WinDivertShutdownMode::Both);
             }
         }
     }
-
     impl Drop for SharedHandle {
         fn drop(&mut self) {
-            // SAFETY: last owner, handle was created with Box::into_raw.
+            // SAFETY: final owner, no outstanding calls.
             unsafe {
-                drop(Box::from_raw(self.0));
+                let _ = sys::WinDivertClose(self.0);
             }
         }
     }
@@ -369,7 +386,7 @@ mod win {
         inbound: Arc<SharedHandle>,
         worker: Option<JoinHandle<()>>,
         returner: Option<JoinHandle<()>>,
-        injector: Option<JoinHandle<()>>,
+        injector: Option<tokio::task::JoinHandle<()>>,
     }
 
     impl WinCapture {
@@ -377,14 +394,21 @@ mod win {
             bridge_port: u16,
             exclude_local_port: u16,
             ports: Arc<PortMap>,
-            dns_tx: mpsc::UnboundedSender<DnsRequest>,
-            mut inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+            dns_tx: mpsc::Sender<DnsRequest>,
+            mut inject_rx: mpsc::Receiver<Vec<u8>>,
         ) -> Result<Self, String> {
             let filter = super::outbound_filter(exclude_local_port);
             let outbound = Arc::new(SharedHandle::new(&filter)?);
             let inbound = Arc::new(SharedHandle::new(RETURN_FILTER)?);
 
-            let worker_out = Arc::clone(&outbound);
+            let mut capture = Self {
+                outbound,
+                inbound,
+                worker: None,
+                returner: None,
+                injector: None,
+            };
+            let worker_out = Arc::clone(&capture.outbound);
             let worker_ports = Arc::clone(&ports);
             let worker = std::thread::Builder::new()
                 .name("perde-capture-out".to_owned())
@@ -401,11 +425,45 @@ mod win {
                                 source_port,
                                 target,
                             }) => {
-                                worker_ports.insert(source_port, target);
+                                let (ip, offset) = if data[0] >> 4 == 4 {
+                                    (
+                                        std::net::IpAddr::from(
+                                            <[u8; 4]>::try_from(&data[12..16]).unwrap(),
+                                        ),
+                                        usize::from(data[0] & 15) * 4,
+                                    )
+                                } else {
+                                    (
+                                        std::net::IpAddr::from(
+                                            <[u8; 16]>::try_from(&data[8..24]).unwrap(),
+                                        ),
+                                        40,
+                                    )
+                                };
+                                let Some(port) =
+                                    worker_ports.register((ip, source_port).into(), target)
+                                else {
+                                    continue;
+                                };
+                                if port != source_port {
+                                    data[offset..offset + 2].copy_from_slice(&port.to_be_bytes());
+                                    if ip.is_ipv4() {
+                                        super::refresh_ipv4_and_transport(&mut data, offset, 6);
+                                    } else {
+                                        super::refresh_ipv6_transport(&mut data, 6);
+                                    }
+                                }
                                 worker_out.send(data, &address);
                             }
                             Some(Action::Dns(request)) => {
-                                let _ = dns_tx.send(request);
+                                let _ = dns_tx.try_send(request);
+                            }
+                            // Unsupported IPv6 extension chains must not escape
+                            // directly when the filter matched an in-scope flow.
+                            None if data.first().is_some_and(|b| b >> 4 == 6)
+                                && !address.loopback() =>
+                            {
+                                continue;
                             }
                             None => worker_out.send(data, &address),
                         }
@@ -413,7 +471,8 @@ mod win {
                 })
                 .map_err(|err| format!("cannot start capture thread: {err}"))?;
 
-            let worker_in = Arc::clone(&inbound);
+            capture.worker = Some(worker);
+            let worker_in = Arc::clone(&capture.inbound);
             let worker_ports = Arc::clone(&ports);
             let returner = std::thread::Builder::new()
                 .name("perde-capture-in".to_owned())
@@ -430,43 +489,57 @@ mod win {
                             }
                             _ => {}
                         }
-                        let mut inbound = address.clone();
+                        let mut inbound = address;
                         inbound.set_outbound(false);
                         worker_in.send(data, &inbound);
                     }
                 })
                 .map_err(|err| format!("cannot start return thread: {err}"))?;
 
-            let inject_out = Arc::clone(&outbound);
-            let injector = std::thread::Builder::new()
-                .name("perde-inject".to_owned())
-                .spawn(move || {
-                    while let Some(reply) = inject_rx.blocking_recv() {
-                        inject_out.send_new_inbound(reply);
-                    }
-                })
-                .map_err(|err| format!("cannot start injector thread: {err}"))?;
+            capture.returner = Some(returner);
+            let inject_out = Arc::clone(&capture.outbound);
+            capture.injector = Some(
+                tokio::runtime::Handle::try_current()
+                    .map_err(|err| err.to_string())?
+                    .spawn(async move {
+                        while let Some(reply) = inject_rx.recv().await {
+                            let mut address = Address::default();
+                            address.set_outbound(false);
+                            address.set_ipv6(reply.first().is_some_and(|b| b >> 4 == 6));
+                            inject_out.send(reply, &address);
+                        }
+                    }),
+            );
+            Ok(capture)
+        }
 
-            Ok(Self {
-                outbound,
-                inbound,
-                worker: Some(worker),
-                returner: Some(returner),
-                injector: Some(injector),
-            })
+        pub fn is_finished(&self) -> bool {
+            self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+                || self.returner.as_ref().is_none_or(JoinHandle::is_finished)
+                || self
+                    .injector
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
         }
 
         pub fn stop(&mut self) {
-            self.outbound.shutdown_and_close();
-            self.inbound.shutdown_and_close();
+            if let Some(injector) = self.injector.take() {
+                injector.abort();
+            }
+            self.outbound.shutdown();
+            self.inbound.shutdown();
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
             if let Some(returner) = self.returner.take() {
                 let _ = returner.join();
             }
-            if let Some(injector) = self.injector.take() {
-                let _ = injector.join();
+        }
+    }
+    impl Drop for WinCapture {
+        fn drop(&mut self) {
+            if self.worker.is_some() || self.returner.is_some() {
+                self.stop();
             }
         }
     }
@@ -573,7 +646,7 @@ mod tests {
     fn outbound_filter_excludes_the_tunnel_port_only() {
         assert_eq!(outbound_filter(0), super::FILTER);
         let filter = outbound_filter(55555);
-        assert!(filter.contains("and (tcp.SrcPort != 55555)"));
+        assert!(filter.contains("and (udp or tcp.SrcPort != 55555)"));
         assert!(filter.starts_with(super::FILTER));
         assert!(!outbound_filter(0).contains("SrcPort"));
     }

@@ -20,7 +20,7 @@ if [ ! -f /etc/perde/perde.env ]; then
   cat > /etc/perde/perde.env <<'EOF'
 PERDE_BIND=127.0.0.1:18100
 PERDE_TOKEN_FILE=/etc/perde/token
-PERDE_ALLOWED_PORTS=80,443
+PERDE_ALLOWED_PORTS=80,443,53
 PERDE_DNS_UPSTREAM=1.1.1.1:53
 EOF
   chown perde:perde /etc/perde/perde.env

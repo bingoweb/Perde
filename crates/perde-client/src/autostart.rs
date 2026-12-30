@@ -79,6 +79,24 @@ pub fn install(exe: &std::path::Path) -> Result<(), String> {
     }
 }
 
+pub fn reconcile(wanted: bool) -> Result<(), String> {
+    if !enabled() {
+        return Ok(());
+    }
+    if wanted != is_installed() {
+        if wanted {
+            install(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+        } else {
+            remove()?;
+        }
+    }
+    if wanted == is_installed() {
+        Ok(())
+    } else {
+        Err("task state mismatch".into())
+    }
+}
+
 /// True when the task exists.
 pub fn is_installed() -> bool {
     let args = query_args();
