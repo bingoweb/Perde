@@ -38,7 +38,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [~] 1.6 — Açılışta otomatik başlatma ve kill switch · field check (user) · CI pending (P-1)
 - [~] 1.7 — DPI sertleştirme · field check (user)
 - [x] 1.8 — VPS kurulumu ve alan adı
-- [~] 1.9 — Otomatik güncelleme ve sürüm hattı · live check (user)
+- [x] 1.9 — Otomatik güncelleme ve sürüm hattı
 
 ## User queue
 
@@ -54,6 +54,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-30 — Claude, 1.9 done: push 3c1a161 release run 52689806557 green (gate, build-linux, build-windows, publish); GitHub Release v0.1.0 has perde-client.exe (real PE, MZ), WinDivert.dll, WinDivert64.sys, perde-relay, manifest.json, manifest.json.sig; publish bumped Cargo.toml to 0.1.1 (commit fd13481, synced). Local `perde-client.exe --surum` prints `Perde 0.1.1`. Phase 1 cards 1.1–1.9 are all done; remaining are the user's field checks (Gate 1: VPS IP visible, packet capture shows only TLS, kill switch, DPI blocks bypassed). Self-review — correctness: release artifacts verified; security: manifest signed and SHA-256 per file.
 - 2026-12-30 — Claude, 1.9 CI follow-up: `Cargo.lock` regenerated after the version revert (--locked builds failed in run 52689179372); build-linux and build-windows now succeed on 0.1.0.
 - 2026-12-30 — Claude, 1.9 fix: the first v0.1.0 release shipped a Linux build named perde-client.exe (client was built on the Linux runner); release deleted. Workflow now builds perde-client on windows-2025 (unset CC/CXX/AR, WinDivert MSVC link) and perde-relay on ubuntu, and publish downloads both artifacts; Cargo version restored to 0.1.0 so the next push publishes a correct v0.1.0.
 - 2026-12-30 — Claude, 1.9: auto-update + release pipeline: `perde-client/src/update.rs` verifies a detached Ed25519 signature (ed25519-dalek 3.0.0 `verify_strict`, public key `igG+sOUC7evbIoPcuAkkD4Ca+H0jT600Bxad/Z35HFw=` embedded; private key only as GitHub secret `PERDE_UPDATE_SIGNING_KEY`, never in the repo), parses `manifest.json` (version + per-file url/sha256/size), compares semver, downloads the three Windows files to `%LOCALAPPDATA%\Perde\update` with SHA-256 check, keeps the previous exe as `perde-client.old.exe`, applies on next start (`App::new`); daily check in `start()`; `--surum` prints the installed version. `.github/workflows/release.yml`: gate job, then publish job (skips when commit starts with "Sürüm") builds relay+client, stages files, builds and signs `manifest.json`, creates GitHub Release `v<version>` with notes from `docs/surum-notlari/<version>.md`, bumps the patch version in Cargo.toml and pushes `Sürüm <version> yayımlandı`. `docs/surum-notlari/0.1.0.md` written (Turkish). Tests: update module 7 tests, client total 66, workspace 98. Gate: Hepsi geçti. (modern-tara 0 findings). Context7 `/dalek-cryptography/curve25519-dalek` recorded. Live check (user): the first release workflow run publishes v0.1.0 and the client shows it; rollback = install `perde-client.old.exe` or the previous release by hand. Self-review — usability: no UI change; version one command; Turkish: release note Turkish; correctness: signature tamper, version compare, manifest parse, checksum, apply/backup tests; security: unsigned/checksum-mismatched updates rejected, previous exe kept, key not in repo.
