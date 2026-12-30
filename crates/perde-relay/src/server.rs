@@ -47,7 +47,7 @@ impl RelayConfig {
             return Err("PERDE_TOKEN_FILE is empty".to_owned());
         }
         let ports_raw =
-            std::env::var("PERDE_ALLOWED_PORTS").unwrap_or_else(|_| "80,443".to_owned());
+            std::env::var("PERDE_ALLOWED_PORTS").unwrap_or_else(|_| "80,443,53".to_owned());
         let mut allowed_ports = Vec::new();
         for part in ports_raw.split(',') {
             let trimmed = part.trim();
@@ -152,8 +152,10 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     if !send_frame(&mut socket, FrameKind::Challenge, 0, nonce.to_vec()).await {
         return;
     }
-    let ok = match recv_frames(&mut socket).await {
-        Some(Ok(frame)) => {
+    // An unauthenticated peer must answer within 10 seconds or the socket is closed.
+    let auth_result = tokio::time::timeout(Duration::from_secs(10), recv_frames(&mut socket)).await;
+    let ok = match auth_result {
+        Ok(Some(Ok(frame))) => {
             frame.kind == FrameKind::Auth
                 && frame.stream_id == 0
                 && auth::verify(&state.config.token, &nonce, &frame.payload)
@@ -244,6 +246,15 @@ async fn handle_open(
     out_tx: &mpsc::UnboundedSender<Vec<u8>>,
 ) -> bool {
     let stream_id = frame.stream_id;
+    if streams.lock().expect("streams lock").len() >= 512 {
+        return send_frame(
+            socket,
+            FrameKind::OpenError,
+            stream_id,
+            b"too many streams".to_vec(),
+        )
+        .await;
+    }
     if stream_id == 0 {
         return send_frame(
             socket,

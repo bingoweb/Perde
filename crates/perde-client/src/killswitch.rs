@@ -1,17 +1,22 @@
-//! Kill switch: while the tunnel is not connected, outbound traffic is blocked
-//! with Windows Firewall rules named `Perde Kill Switch`.
+//! Kill switch: while the tunnel is not connected, outbound traffic is blocked.
 //!
-//! Rule command vectors are pure and tested everywhere; the real `netsh` calls
-//! run only when execution is enabled by the desktop entry point, so tests and
-//! library users never touch the machine's firewall.
+//! Windows Firewall lets block rules win over allow rules, so a "block all" rule
+//! would also block the tunnel itself. Instead the default outbound policy of
+//! every profile is switched to "block", and two allow rules keep Perde itself
+//! (so it can reach the relay) and loopback (so the local bridge works) open.
+//! Lifting restores the Windows default policy (`blockinbound,allowoutbound`)
+//! and removes the allow rules.
+//!
+//! Command vectors are pure and tested everywhere; real `netsh` calls run only
+//! when execution is enabled by the desktop entry point, so tests and library
+//! users never touch the machine's firewall.
 
 use crate::model::ConnectionState;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Block rule name, loopback allow rule name and the program allow rule name.
-pub const RULE_BLOCK: &str = "Perde Kill Switch";
-pub const RULE_LOOPBACK: &str = "Perde Kill Switch Loopback";
+/// Allow rule names.
 pub const RULE_PROGRAM: &str = "Perde Kill Switch Program";
+pub const RULE_LOOPBACK: &str = "Perde Kill Switch Loopback";
 
 /// Executable used for firewall rule commands.
 pub const NETSH: &str = "netsh.exe";
@@ -27,39 +32,7 @@ fn enabled() -> bool {
     EXECUTION_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Arguments that add the block-all-outbound rule.
-pub fn block_args() -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-        "add".to_owned(),
-        "rule".to_owned(),
-        format!("name={RULE_BLOCK}"),
-        "dir=out".to_owned(),
-        "action=block".to_owned(),
-        "profile=any".to_owned(),
-        "enable=yes".to_owned(),
-    ]
-}
-
-/// Arguments that add the loopback allow rule (placed before the block in priority).
-pub fn loopback_args() -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-        "add".to_owned(),
-        "rule".to_owned(),
-        format!("name={RULE_LOOPBACK}"),
-        "dir=out".to_owned(),
-        "action=allow".to_owned(),
-        "profile=any".to_owned(),
-        "enable=yes".to_owned(),
-        "remoteip=127.0.0.0/8,::1".to_owned(),
-    ]
-}
-
-/// Arguments that allow the Perde executable itself outbound, so the tunnel can
-/// connect while every other application is blocked.
+/// Arguments that allow the Perde executable itself outbound while blocked.
 pub fn program_args(exe: &std::path::Path) -> Vec<String> {
     vec![
         "advfirewall".to_owned(),
@@ -75,14 +48,19 @@ pub fn program_args(exe: &std::path::Path) -> Vec<String> {
     ]
 }
 
-/// Arguments that delete the block rule.
-pub fn delete_block_args() -> Vec<String> {
+/// Arguments that allow loopback outbound while blocked.
+pub fn loopback_args() -> Vec<String> {
     vec![
         "advfirewall".to_owned(),
         "firewall".to_owned(),
-        "delete".to_owned(),
+        "add".to_owned(),
         "rule".to_owned(),
-        format!("name={RULE_BLOCK}"),
+        format!("name={RULE_LOOPBACK}"),
+        "dir=out".to_owned(),
+        "action=allow".to_owned(),
+        "profile=any".to_owned(),
+        "enable=yes".to_owned(),
+        "remoteip=127.0.0.0/8,::1".to_owned(),
     ]
 }
 
@@ -105,6 +83,28 @@ pub fn delete_loopback_args() -> Vec<String> {
         "delete".to_owned(),
         "rule".to_owned(),
         format!("name={RULE_LOOPBACK}"),
+    ]
+}
+
+/// Arguments that switch every profile to blocking outbound traffic.
+pub fn block_policy_args() -> Vec<String> {
+    vec![
+        "advfirewall".to_owned(),
+        "set".to_owned(),
+        "allprofiles".to_owned(),
+        "firewallpolicy".to_owned(),
+        "blockinbound,blockoutbound".to_owned(),
+    ]
+}
+
+/// Arguments that restore the Windows default policy.
+pub fn restore_policy_args() -> Vec<String> {
+    vec![
+        "advfirewall".to_owned(),
+        "set".to_owned(),
+        "allprofiles".to_owned(),
+        "firewallpolicy".to_owned(),
+        "blockinbound,allowoutbound".to_owned(),
     ]
 }
 
@@ -131,7 +131,7 @@ fn run_hidden(args: &[String]) -> Result<bool, String> {
 }
 
 fn add_rules() -> Result<(), String> {
-    // Allow rules are added first so loopback and Perde itself stay reachable under the block.
+    // Allow rules first, then the block policy: the tunnel itself stays reachable.
     if !run_hidden(&loopback_args())? {
         return Err("loopback rule failed".to_owned());
     }
@@ -140,20 +140,22 @@ fn add_rules() -> Result<(), String> {
         let _ = run_hidden(&delete_loopback_args());
         return Err("program rule failed".to_owned());
     }
-    if !run_hidden(&block_args())? {
+    if !run_hidden(&block_policy_args())? {
+        let _ = run_hidden(&restore_policy_args());
         let _ = run_hidden(&delete_program_args());
         let _ = run_hidden(&delete_loopback_args());
-        return Err("block rule failed".to_owned());
+        return Err("block policy failed".to_owned());
     }
     Ok(())
 }
 
 fn delete_rules() -> Result<(), String> {
-    let first = run_hidden(&delete_block_args())?;
+    // Restore the default policy first so the machine is never left blocked.
+    let restored = run_hidden(&restore_policy_args())?;
+    let first = run_hidden(&delete_program_args())?;
     let second = run_hidden(&delete_loopback_args())?;
-    let third = run_hidden(&delete_program_args())?;
-    if !first && !second && !third {
-        return Err("no rule removed".to_owned());
+    if !restored && !first && !second {
+        return Err("policy not restored".to_owned());
     }
     Ok(())
 }
@@ -226,19 +228,19 @@ fn real_exec(block: bool) -> bool {
     if block {
         add_rules().is_ok()
     } else {
-        // Lifting is best-effort: missing rules are already lifted.
         delete_rules().is_ok() || true
     }
 }
 
-/// Remove every rule this program created (on exit or uninstall).
+/// Remove every rule this program created and restore the default policy
+/// (on exit or uninstall).
 pub fn remove_all() {
     if !enabled() {
         return;
     }
-    let _ = run_hidden(&delete_block_args());
-    let _ = run_hidden(&delete_loopback_args());
+    let _ = run_hidden(&restore_policy_args());
     let _ = run_hidden(&delete_program_args());
+    let _ = run_hidden(&delete_loopback_args());
 }
 
 #[cfg(test)]
@@ -246,56 +248,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn block_rule_blocks_all_outbound_profiles() {
-        let args = block_args();
+    fn block_policy_blocks_outbound_on_every_profile() {
         assert_eq!(
-            args,
+            block_policy_args(),
             [
                 "advfirewall",
-                "firewall",
-                "add",
-                "rule",
-                "name=Perde Kill Switch",
-                "dir=out",
-                "action=block",
-                "profile=any",
-                "enable=yes",
+                "set",
+                "allprofiles",
+                "firewallpolicy",
+                "blockinbound,blockoutbound",
             ]
+        );
+        assert_eq!(
+            restore_policy_args().last().unwrap(),
+            "blockinbound,allowoutbound"
         );
     }
 
     #[test]
-    fn loopback_rule_allows_loopback_only() {
-        let args = loopback_args();
-        assert!(args.contains(&format!("name={RULE_LOOPBACK}")));
-        assert!(args.contains(&"action=allow".to_owned()));
-        assert!(args.contains(&"remoteip=127.0.0.0/8,::1".to_owned()));
-        assert!(args.contains(&"dir=out".to_owned()));
+    fn allow_rules_keep_perde_and_loopback_open() {
+        let exe = std::path::Path::new("C:\\Program Files\\Perde\\perde-client.exe");
+        let program = program_args(exe);
+        assert!(program.contains(&"action=allow".to_owned()));
+        assert!(program.contains(&"dir=out".to_owned()));
+        assert!(program.contains(&"program=C:\\Program Files\\Perde\\perde-client.exe".to_owned()));
+        assert!(program.contains(&format!("name={RULE_PROGRAM}")));
+        let loopback = loopback_args();
+        assert!(loopback.contains(&"action=allow".to_owned()));
+        assert!(loopback.contains(&"remoteip=127.0.0.0/8,::1".to_owned()));
+        assert!(loopback.contains(&format!("name={RULE_LOOPBACK}")));
     }
 
     #[test]
     fn delete_commands_name_both_rules() {
         assert_eq!(
-            delete_block_args().last().unwrap(),
-            "name=Perde Kill Switch"
-        );
-        assert_eq!(
             delete_program_args().last().unwrap(),
             "name=Perde Kill Switch Program"
         );
-        let args = program_args(std::path::Path::new(
-            "C:\\Program Files\\Perde\\perde-client.exe",
-        ));
-        assert!(args.contains(&"action=allow".to_owned()));
-        assert!(args.contains(&"dir=out".to_owned()));
-        assert!(args.contains(&"program=C:\\Program Files\\Perde\\perde-client.exe".to_owned()));
-        assert_eq!(RULE_PROGRAM, "Perde Kill Switch Program");
         assert_eq!(
             delete_loopback_args().last().unwrap(),
             "name=Perde Kill Switch Loopback"
         );
         assert_eq!(NETSH, "netsh.exe");
-        assert_eq!(RULE_BLOCK, "Perde Kill Switch");
     }
 
     #[test]

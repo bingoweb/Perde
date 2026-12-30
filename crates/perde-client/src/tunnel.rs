@@ -143,14 +143,28 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), TunnelError> {
         Some((authority, tail)) => (authority, format!("/{tail}")),
         None => (rest, "/".to_owned()),
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port_text)) => (
-            host.to_owned(),
-            port_text
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        // IPv6 literal: [addr] or [addr]:port
+        let Some((host, rest)) = stripped.split_once(']') else {
+            return Err(TunnelError::BadUrl("invalid IPv6 host"));
+        };
+        let port = match rest.strip_prefix(':') {
+            Some(port_text) => port_text
                 .parse::<u16>()
                 .map_err(|_| TunnelError::BadUrl("invalid port"))?,
-        ),
-        None => (authority.to_owned(), default_port),
+            None => default_port,
+        };
+        (host.to_owned(), port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port_text)) => (
+                host.to_owned(),
+                port_text
+                    .parse::<u16>()
+                    .map_err(|_| TunnelError::BadUrl("invalid port"))?,
+            ),
+            None => (authority.to_owned(), default_port),
+        }
     };
     if host.is_empty() {
         return Err(TunnelError::BadUrl("missing host"));
@@ -234,7 +248,12 @@ impl Tunnel {
             if tls.version.is_empty() {
                 tls.version = "unknown".to_owned();
             }
-            let request = format!("wss://{host}{path}");
+            let authority = if port == 443 {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            };
+            let request = format!("wss://{authority}{path}");
             let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, client_async(request, tls_stream))
                 .await
                 .map_err(|_| TunnelError::Timeout("handshake"))?
@@ -389,6 +408,13 @@ impl Tunnel {
         } else {
             Ok(payload)
         }
+    }
+
+    /// True once the reader task ended (relay closed the connection or the
+    /// network dropped): the tunnel can no longer carry traffic.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// Close the tunnel and stop its tasks.
@@ -904,6 +930,17 @@ mod tests {
             received.extend_from_slice(&chunk);
         }
         assert_eq!(received, big);
+    }
+
+    #[tokio::test]
+    async fn close_marks_the_tunnel_closed() {
+        let addr = fake_relay("tok").await;
+        let tunnel = Tunnel::connect(&format!("ws://{addr}/tunnel"), "tok")
+            .await
+            .expect("connect");
+        assert!(!tunnel.is_closed());
+        tunnel.close();
+        assert!(tunnel.is_closed());
     }
 
     #[tokio::test]

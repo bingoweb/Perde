@@ -127,19 +127,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if self.first_write && !self.pending.is_empty() {
-            // A flush while the first write is still being fragmented waits on the
-            // same pause timer, registering its waker so the task wakes up.
-            if let Some(delay) = self.delay.as_mut() {
-                if delay.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                self.delay = None;
+            // A flush while the first write is still being fragmented keeps
+            // draining the remaining chunks (poll_write ignores the empty buffer
+            // while pending is non-empty); it never sleeps without progress.
+            match self.as_mut().poll_write(cx, &[]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Ready(Ok(_)) => {}
             }
-            self.delay = Some(Box::pin(tokio::time::sleep(self.gap)));
-            if let Some(delay) = self.delay.as_mut() {
-                let _ = delay.as_mut().poll(cx);
-            }
-            return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }

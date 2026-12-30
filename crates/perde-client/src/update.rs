@@ -209,24 +209,14 @@ pub fn apply_pending_update(dir: &Path, current_exe: &Path) -> Result<bool, Upda
     let backup = target_dir.join("perde-client.old.exe");
     let staged_exe = dir.join("perde-client.exe");
     let new_bytes = std::fs::read(&staged_exe).map_err(|err| err.to_string())?;
-    // Keep the previous executable for rollback, unless the new one equals it (same update retried).
-    if current.is_file() {
-        let old_bytes = std::fs::read(&current).unwrap_or_default();
-        if old_bytes != new_bytes && !backup.is_file() {
-            std::fs::copy(&current, &backup).map_err(|err| format!("backup failed: {err}"))?;
-        }
-    }
-    for name in ["WinDivert.dll", "WinDivert64.sys"] {
-        let staged = dir.join(name);
-        if staged.is_file() {
-            let target = target_dir.join(name);
-            let temp = target_dir.join(format!("{name}.new"));
-            std::fs::copy(&staged, &temp).map_err(|err| format!("stage {name}: {err}"))?;
-            std::fs::rename(&temp, &target).map_err(|err| format!("replace {name}: {err}"))?;
-        }
-    }
+    // Stage the new exe first; nothing on disk changes until all pieces are ready.
     let temp_exe = target_dir.join("perde-client.new.exe");
     std::fs::write(&temp_exe, &new_bytes).map_err(|err| format!("stage exe: {err}"))?;
+    // Always refresh the rollback copy (an older backup would make the rename fail).
+    if backup.is_file() && std::fs::remove_file(&backup).is_err() {
+        let _ = std::fs::remove_file(&temp_exe);
+        return Err("old backup could not be removed".to_owned());
+    }
     // The running executable cannot be overwritten in place on Windows; a rename
     // of the running image is allowed, then the new image takes its name. If the
     // rename fails, the update stays staged and is retried on the next start.
@@ -237,6 +227,22 @@ pub fn apply_pending_update(dir: &Path, current_exe: &Path) -> Result<bool, Upda
     if let Err(err) = std::fs::rename(&temp_exe, &current) {
         let _ = std::fs::rename(&backup, &current);
         return Err(format!("new exe could not be placed: {err}"));
+    }
+    // Only after the exe swap succeeded are the WinDivert files replaced; a
+    // failure here rolls the exe back so the old version stays consistent.
+    for name in ["WinDivert.dll", "WinDivert64.sys"] {
+        let staged = dir.join(name);
+        if staged.is_file() {
+            let target = target_dir.join(name);
+            let temp = target_dir.join(format!("{name}.new"));
+            let step = std::fs::copy(&staged, &temp).and_then(|_| std::fs::rename(&temp, &target));
+            if let Err(err) = step {
+                let _ = std::fs::remove_file(&temp);
+                let _ = std::fs::remove_file(&current);
+                let _ = std::fs::rename(&backup, &current);
+                return Err(format!("replace {name}: {err}"));
+            }
+        }
     }
     for name in WINDOWS_FILES {
         let _ = std::fs::remove_file(dir.join(name));
@@ -385,6 +391,16 @@ mod tests {
             b"new-sys"
         );
         assert!(!has_pending_update(&dir));
+        // A second update refreshes the rollback copy instead of failing on it.
+        std::fs::write(dir.join("perde-client.exe"), b"newer-exe").unwrap();
+        std::fs::write(dir.join("WinDivert.dll"), b"newer-dll").unwrap();
+        std::fs::write(dir.join("WinDivert64.sys"), b"newer-sys").unwrap();
+        assert!(apply_pending_update(&dir, &exe).unwrap());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"newer-exe");
+        assert_eq!(
+            std::fs::read(work.join("perde-client.old.exe")).unwrap(),
+            b"new-exe"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

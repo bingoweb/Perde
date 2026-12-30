@@ -91,16 +91,19 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
             }
         };
         println!("perde --duman: connected: {}", tunnel.diagnostics());
-        let listener =
-            match tokio::net::TcpListener::bind(("0.0.0.0", crate::bridge::DEFAULT_BRIDGE_PORT))
-                .await
-            {
-                Ok(listener) => listener,
-                Err(err) => {
-                    println!("perde --duman: bridge bind failed: {err}");
-                    return;
-                }
-            };
+        let mut listeners = Vec::new();
+        match tokio::net::TcpListener::bind(("0.0.0.0", crate::bridge::DEFAULT_BRIDGE_PORT)).await {
+            Ok(listener) => listeners.push(listener),
+            Err(err) => {
+                println!("perde --duman: bridge bind failed: {err}");
+                return;
+            }
+        }
+        if let Ok(listener) =
+            tokio::net::TcpListener::bind(("::", crate::bridge::DEFAULT_BRIDGE_PORT)).await
+        {
+            listeners.push(listener);
+        }
         let ports = std::sync::Arc::new(crate::bridge::PortMap::new());
         let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -123,7 +126,7 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
         );
         let bridge_tunnel = std::sync::Arc::clone(&tunnel);
         let bridge = tokio::spawn(async move {
-            crate::bridge::run(listener, bridge_tunnel, ports, dns_rx, inject_tx).await;
+            crate::bridge::run(listeners, bridge_tunnel, ports, dns_rx, inject_tx).await;
         });
         let started = tokio::time::Instant::now();
         let mut next_report = 5u64;

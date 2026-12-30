@@ -3,8 +3,8 @@
 //! The pure packet helpers run (and are tested) on every platform. The Windows
 //! module drives WinDivert with them; other platforms get a stub.
 
-use crate::bridge::{DnsRequest, PortMap, Target, parse_dns_packet};
-use std::net::Ipv4Addr;
+use crate::bridge::{DnsRequest, PortMap, Target, parse_dns_packet, parse_dns_packet_v6};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 /// WinDivert filter for outbound web and DNS packets.
@@ -159,6 +159,98 @@ pub fn handle_return_ipv4(packet: &mut [u8], bridge_port: u16, ports: &PortMap) 
     true
 }
 
+fn refresh_ipv6_transport(packet: &mut [u8], next_header: u8) {
+    let offset = match next_header {
+        6 => 40 + 16,
+        17 => 40 + 6,
+        _ => return,
+    };
+    if packet.len() < 48 || offset + 2 > packet.len() {
+        return;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let upper_len = payload_len.min(packet.len() - 40);
+    if upper_len < 8 {
+        return;
+    }
+    packet[offset..offset + 2].copy_from_slice(&[0, 0]);
+    let mut pseudo = Vec::with_capacity(40 + upper_len);
+    pseudo.extend_from_slice(&packet[8..24]);
+    pseudo.extend_from_slice(&packet[24..40]);
+    pseudo.extend_from_slice(&(upper_len as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, next_header]);
+    pseudo.extend_from_slice(&packet[40..40 + upper_len]);
+    let mut value = checksum(&pseudo);
+    if next_header == 17 && value == 0 {
+        value = 0xFFFF;
+    }
+    packet[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+}
+
+/// Inspect an outbound IPv6 packet and rewrite it in place when it is in scope.
+/// Only TCP 80/443/53 and UDP 53 with no extension headers are handled.
+#[must_use]
+pub fn handle_outbound_ipv6(packet: &mut [u8], bridge_port: u16) -> Option<Action> {
+    if packet.len() < 48 || packet[0] >> 4 != 6 {
+        return None;
+    }
+    let next_header = packet[6];
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if payload_len < 8 || 40 + payload_len > packet.len() {
+        return None;
+    }
+    let source_port = u16::from_be_bytes([packet[40], packet[41]]);
+    let dest_port = u16::from_be_bytes([packet[42], packet[43]]);
+    let mut dest_bytes = [0u8; 16];
+    dest_bytes.copy_from_slice(&packet[24..40]);
+    let dest_ip = Ipv6Addr::from(dest_bytes);
+    if dest_ip.is_loopback() {
+        return None;
+    }
+    if next_header == 17 && dest_port == 53 {
+        let request = parse_dns_packet_v6(&packet[..40 + payload_len])?;
+        return Some(Action::Dns(request));
+    }
+    if next_header == 6 && matches!(dest_port, 53 | 80 | 443) {
+        let mut local = [0u8; 16];
+        local.copy_from_slice(&packet[8..24]);
+        packet[24..40].copy_from_slice(&local);
+        packet[42..44].copy_from_slice(&bridge_port.to_be_bytes());
+        refresh_ipv6_transport(packet, 6);
+        return Some(Action::Tcp {
+            source_port,
+            target: Target {
+                host: dest_ip.to_string(),
+                port: dest_port,
+            },
+        });
+    }
+    None
+}
+
+/// Restore the original source address and port on an IPv6 bridge reply packet.
+#[must_use]
+pub fn handle_return_ipv6(packet: &mut [u8], bridge_port: u16, ports: &PortMap) -> bool {
+    if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 6 {
+        return false;
+    }
+    let source_port = u16::from_be_bytes([packet[40], packet[41]]);
+    let dest_port = u16::from_be_bytes([packet[42], packet[43]]);
+    if source_port != bridge_port {
+        return false;
+    }
+    let Some(target) = ports.get(dest_port) else {
+        return false;
+    };
+    let Ok(ip) = target.host.parse::<Ipv6Addr>() else {
+        return false;
+    };
+    packet[8..24].copy_from_slice(&ip.octets());
+    packet[40..42].copy_from_slice(&target.port.to_be_bytes());
+    refresh_ipv6_transport(packet, 6);
+    true
+}
+
 /// Running capture loop.
 pub struct Capture {
     #[cfg(windows)]
@@ -196,7 +288,10 @@ impl Capture {
 
 #[cfg(windows)]
 mod win {
-    use super::{Action, RETURN_FILTER, handle_outbound_ipv4, handle_return_ipv4};
+    use super::{
+        Action, RETURN_FILTER, handle_outbound_ipv4, handle_outbound_ipv6, handle_return_ipv4,
+        handle_return_ipv6,
+    };
     use crate::bridge::{DnsRequest, PortMap};
     use std::sync::Arc;
     use std::thread::JoinHandle;
@@ -296,7 +391,12 @@ mod win {
                 .spawn(move || {
                     let mut buffer = vec![0u8; 65_535];
                     while let Some((mut data, address)) = worker_out.recv(&mut buffer) {
-                        match handle_outbound_ipv4(&mut data, bridge_port) {
+                        let action = match data.first().copied().unwrap_or(0) >> 4 {
+                            4 => handle_outbound_ipv4(&mut data, bridge_port),
+                            6 => handle_outbound_ipv6(&mut data, bridge_port),
+                            _ => None,
+                        };
+                        match action {
                             Some(Action::Tcp {
                                 source_port,
                                 target,
@@ -321,7 +421,15 @@ mod win {
                     let mut buffer = vec![0u8; 65_535];
                     while let Some((mut data, address)) = worker_in.recv(&mut buffer) {
                         // Unhandled packets (for example injected DNS replies) pass through unchanged.
-                        let _ = handle_return_ipv4(&mut data, bridge_port, &worker_ports);
+                        match data.first().copied().unwrap_or(0) >> 4 {
+                            4 => {
+                                let _ = handle_return_ipv4(&mut data, bridge_port, &worker_ports);
+                            }
+                            6 => {
+                                let _ = handle_return_ipv6(&mut data, bridge_port, &worker_ports);
+                            }
+                            _ => {}
+                        }
                         let mut inbound = address.clone();
                         inbound.set_outbound(false);
                         worker_in.send(data, &inbound);
@@ -468,6 +576,66 @@ mod tests {
         assert!(filter.contains("and (tcp.SrcPort != 55555)"));
         assert!(filter.starts_with(super::FILTER));
         assert!(!outbound_filter(0).contains("SrcPort"));
+    }
+
+    fn tcp_syn_v6_to(dest: [u8; 16], dest_port: u16) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&20u16.to_be_bytes());
+        packet[6] = 6;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        packet[24..40].copy_from_slice(&dest);
+        packet.extend_from_slice(&50000u16.to_be_bytes());
+        packet.extend_from_slice(&dest_port.to_be_bytes());
+        packet.extend_from_slice(&[0u8; 16]);
+        packet[40 + 12] = 0x50;
+        packet[40 + 13] = 0x02;
+        packet
+    }
+
+    #[test]
+    fn rewrites_web_tcp_v6_to_bridge_and_back() {
+        let dest = [
+            0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ];
+        let mut packet = tcp_syn_v6_to(dest, 443);
+        let action = handle_outbound_ipv6(&mut packet, 18080).expect("action");
+        match action {
+            Action::Tcp {
+                source_port,
+                target,
+            } => {
+                assert_eq!(source_port, 50000);
+                assert_eq!(target.port, 443);
+                assert_eq!(target.host, "2606:4700:4700::1111");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(&packet[24..40], &packet[8..24]);
+        assert_eq!(u16::from_be_bytes([packet[42], packet[43]]), 18080);
+
+        let ports = PortMap::new();
+        ports.insert(
+            50000,
+            Target {
+                host: "2606:4700:4700::1111".to_owned(),
+                port: 443,
+            },
+        );
+        let mut reply = tcp_syn_v6_to([0; 16], 0);
+        reply[24..40].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        reply[40..42].copy_from_slice(&18080u16.to_be_bytes());
+        reply[42..44].copy_from_slice(&50000u16.to_be_bytes());
+        assert!(handle_return_ipv6(&mut reply, 18080, &ports));
+        assert_eq!(&reply[8..24], &dest);
+        assert_eq!(u16::from_be_bytes([reply[40], reply[41]]), 443);
+    }
+
+    #[test]
+    fn ignores_loopback_ipv6() {
+        let mut packet = tcp_syn_v6_to([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 443);
+        assert_eq!(handle_outbound_ipv6(&mut packet, 18080), None);
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub struct App {
     config: Config,
     model: Model,
     tunnel: Option<Arc<Tunnel>>,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
     kill_switch: KillSwitch,
@@ -87,7 +87,7 @@ impl App {
             config,
             model: Model::new(),
             tunnel: None,
-            runtime,
+            runtime: Some(runtime),
             tx,
             rx,
             kill_switch,
@@ -148,6 +148,10 @@ impl App {
         self.kill_switch
     }
 
+    fn rt(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref().expect("tokio runtime")
+    }
+
     fn config_complete(&self) -> bool {
         !self.config.server_url.is_empty() && !self.config.token.is_empty()
     }
@@ -156,7 +160,9 @@ impl App {
     /// and block outbound traffic until the tunnel is up.
     pub fn start(&mut self) {
         if self.config.auto_start && self.config_complete() {
-            if let Ok(exe) = std::env::current_exe() {
+            if !autostart::is_installed()
+                && let Ok(exe) = std::env::current_exe()
+            {
                 let _ = autostart::install(&exe);
             }
         } else {
@@ -168,21 +174,29 @@ impl App {
             self.sync_kill_switch();
         }
         // Daily signed update check in the background; failures are ignored.
-        let runtime = self.runtime.handle().clone();
+        let runtime = self.rt().handle().clone();
         runtime.spawn(async move {
-            let check = tokio::task::spawn_blocking(|| {
-                crate::update::check_for_update(
-                    env!("CARGO_PKG_VERSION"),
-                    crate::update::MANIFEST_URL,
-                )
-            })
-            .await;
-            if let Ok(Ok(Some(manifest))) = check {
-                let dir = crate::update::update_dir();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::update::stage_update(&dir, &manifest)
-                })
-                .await;
+            let mut last_checked: Option<std::time::SystemTime> = None;
+            loop {
+                let now = std::time::SystemTime::now();
+                if crate::update::check_due(last_checked, now) {
+                    last_checked = Some(now);
+                    let check = tokio::task::spawn_blocking(|| {
+                        crate::update::check_for_update(
+                            env!("CARGO_PKG_VERSION"),
+                            crate::update::MANIFEST_URL,
+                        )
+                    })
+                    .await;
+                    if let Ok(Ok(Some(manifest))) = check {
+                        let dir = crate::update::update_dir();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::update::stage_update(&dir, &manifest)
+                        })
+                        .await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
     }
@@ -216,7 +230,7 @@ impl App {
         let tx = self.tx.clone();
         let url = self.config.server_url.clone();
         let token = self.config.token.clone();
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             match Tunnel::connect(&url, &token).await {
                 Ok(tunnel) => {
                     let _ = tx.send(AppEvent::Connected(Arc::new(tunnel)));
@@ -256,11 +270,21 @@ impl App {
             match event {
                 AppEvent::Connected(tunnel) => {
                     if self.model.state() == ConnectionState::Connecting {
-                        self.start_traffic(Arc::clone(&tunnel));
-                        self.tunnel = Some(tunnel);
-                        self.model.apply(Event::Connected);
-                        self.sync_kill_switch();
-                        changed = true;
+                        match self.start_traffic(Arc::clone(&tunnel)) {
+                            Ok(()) => {
+                                self.tunnel = Some(tunnel);
+                                self.model.apply(Event::Connected);
+                                self.sync_kill_switch();
+                                changed = true;
+                            }
+                            Err(message) => {
+                                tunnel.close();
+                                self.last_error = Some(message);
+                                self.model.apply(Event::Failed);
+                                self.sync_kill_switch();
+                                changed = true;
+                            }
+                        }
                     } else {
                         tunnel.close();
                     }
@@ -276,6 +300,23 @@ impl App {
                 }
             }
         }
+        // The relay closed the link (or the network dropped): treat it as a failure
+        // so the kill switch applies and the retry loop brings the tunnel back.
+        if self.model.state() == ConnectionState::Connected
+            && self
+                .tunnel
+                .as_ref()
+                .is_some_and(|tunnel| tunnel.is_closed())
+        {
+            self.stop_traffic();
+            if let Some(tunnel) = self.tunnel.take() {
+                tunnel.close();
+            }
+            self.last_error = Some("tunnel connection lost".to_owned());
+            self.model.apply(Event::Failed);
+            self.sync_kill_switch();
+            changed = true;
+        }
         if retry_due(
             Instant::now(),
             self.last_attempt,
@@ -290,45 +331,55 @@ impl App {
     }
 
     /// Start capturing web + DNS traffic and bridging it into the tunnel.
-    /// A capture failure (for example when not running as administrator) leaves
-    /// the tunnel connected without local capture.
-    fn start_traffic(&mut self, tunnel: Arc<Tunnel>) {
+    /// Any failure (bridge port busy, capture not permitted) is returned to the
+    /// caller, which fails the connection instead of leaking traffic unproxied.
+    fn start_traffic(&mut self, tunnel: Arc<Tunnel>) -> Result<(), String> {
         self.stop_traffic();
         // poll() runs on the UI thread; entering the runtime gives from_std/spawn
         // the reactor context they need.
-        let _guard = self.runtime.enter();
-        let std_listener =
-            match std::net::TcpListener::bind(("0.0.0.0", bridge::DEFAULT_BRIDGE_PORT)) {
-                Ok(listener) => listener,
-                Err(_) => return,
-            };
-        if std_listener.set_nonblocking(true).is_err() {
-            return;
+        let _guard = self.rt().enter();
+        let mut listeners = Vec::new();
+        let std_listener = std::net::TcpListener::bind(("0.0.0.0", bridge::DEFAULT_BRIDGE_PORT))
+            .map_err(|err| format!("bridge IPv4 bind failed: {err}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|err| format!("bridge IPv4 nonblocking failed: {err}"))?;
+        listeners.push(
+            tokio::net::TcpListener::from_std(std_listener)
+                .map_err(|err| format!("bridge IPv4 listener failed: {err}"))?,
+        );
+        match std::net::TcpListener::bind(("::", bridge::DEFAULT_BRIDGE_PORT)) {
+            Ok(ipv6) => {
+                if ipv6.set_nonblocking(true).is_ok()
+                    && let Ok(listener) = tokio::net::TcpListener::from_std(ipv6)
+                {
+                    listeners.push(listener);
+                }
+            }
+            Err(_) => {
+                // A machine without IPv6 cannot carry IPv6 traffic anyway.
+            }
         }
-        let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
-            return;
-        };
         let ports = Arc::new(PortMap::new());
         let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel();
-        let Ok(capture) = Capture::start(
+        let capture = Capture::start(
             bridge::DEFAULT_BRIDGE_PORT,
             tunnel.local_port(),
             Arc::clone(&ports),
             dns_tx.clone(),
             inject_rx,
-        ) else {
-            return;
-        };
+        )?;
         let bridge_tunnel = Arc::clone(&tunnel);
-        let bridge = self.runtime.spawn(async move {
-            bridge::run(listener, bridge_tunnel, ports, dns_rx, inject_tx).await;
+        let bridge = self.rt().spawn(async move {
+            bridge::run(listeners, bridge_tunnel, ports, dns_rx, inject_tx).await;
         });
         self.traffic = Some(Traffic {
             capture,
             dns_tx,
             bridge,
         });
+        Ok(())
     }
 
     fn stop_traffic(&mut self) {
@@ -347,6 +398,9 @@ impl App {
             tunnel.close();
         }
         killswitch::remove_all();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 

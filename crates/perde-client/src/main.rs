@@ -36,6 +36,13 @@ fn main() {
             if elevation::relaunch_elevated(&forwarded) {
                 return;
             }
+            // Elevation refused (UAC cancelled or ShellExecute failed): never run
+            // unelevated, because capture and the kill switch would silently fail.
+            return;
+        }
+        if !elevation::is_admin() {
+            // Started with --elevated but without administrator rights: refuse too.
+            return;
         }
         perde_client::run();
     }

@@ -16,7 +16,12 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
+                || octets[0] == 0
                 || (octets[0] == 100 && (octets[1] & 0xC0) == 64)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (octets[1] & 0xFE) == 18)
+                || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+                || octets[0] >= 240
         }
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];
@@ -25,6 +30,9 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v6.is_unspecified()
                 || (first & 0xFE00) == 0xFC00
                 || (first & 0xFFC0) == 0xFE80
+                || first == 0x2002
+                || (first == 0x0064 && v6.segments()[1] == 0xFF9B)
+                || first == 0
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|v4| is_blocked_ip(IpAddr::V4(v4)))
@@ -58,10 +66,12 @@ pub async fn resolve_dns(query: &[u8], upstream: SocketAddr, timeout: Duration) 
         "0.0.0.0:0"
     };
     let socket = UdpSocket::bind(bind).await.ok()?;
-    socket.send_to(query, upstream).await.ok()?;
+    // Connect the socket so only datagrams from the upstream resolver are accepted.
+    socket.connect(upstream).await.ok()?;
+    socket.send(query).await.ok()?;
     let mut buf = [0u8; 4096];
-    match tokio::time::timeout(timeout, socket.recv_from(&mut buf)).await {
-        Ok(Ok((read, _))) => Some(buf[..read].to_vec()),
+    match tokio::time::timeout(timeout, socket.recv(&mut buf)).await {
+        Ok(Ok(read)) => Some(buf[..read].to_vec()),
         _ => None,
     }
 }
@@ -88,6 +98,20 @@ mod tests {
             IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)),
             IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
             IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001)),
+        ] {
+            assert!(is_blocked_ip(ip), "{ip} should be blocked");
+        }
+    }
+
+    #[test]
+    fn blocks_reserved_and_translation_ranges() {
+        for ip in [
+            IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 0, 8)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2002, 0x0a00, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0x0a00, 0x0001)),
         ] {
             assert!(is_blocked_ip(ip), "{ip} should be blocked");
         }

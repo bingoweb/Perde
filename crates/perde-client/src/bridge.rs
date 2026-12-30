@@ -155,6 +155,40 @@ pub fn build_udp_reply(packet: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Build a SERVFAIL reply for a query whose upstream lookup failed, with the
+/// same transaction id and question so the client stops waiting at once.
+#[must_use]
+pub fn servfail_for(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let mut reply = query.to_vec();
+    reply[2] = (reply[2] & 0x01) | 0x80; // QR = response, keep RD
+    reply[3] = (reply[3] & 0xF0) | 0x02; // RA = 0, RCODE = SERVFAIL
+    Some(reply)
+}
+
+/// Rewrite the transaction id and the question of a cached answer so it matches
+/// the new query before it is injected as a UDP reply.
+#[must_use]
+pub fn rebind_answer(query: &[u8], answer: Vec<u8>) -> Vec<u8> {
+    if query.len() < 2 || answer.len() < 12 {
+        return answer;
+    }
+    let mut bound = answer;
+    bound[0] = query[0];
+    bound[1] = query[1];
+    if let Some(key) = dns_question_key(query) {
+        // Copy the question section from the new query (same key bytes, possibly different case).
+        let start = 12;
+        let end = start + key.len();
+        if end <= bound.len() && end <= query.len() {
+            bound[start..end].copy_from_slice(&query[start..end]);
+        }
+    }
+    bound
+}
+
 /// Parse a captured outbound UDP DNS IPv4 packet into a DnsRequest.
 #[must_use]
 pub fn parse_dns_packet(packet: &[u8]) -> Option<DnsRequest> {
@@ -297,9 +331,77 @@ pub fn dns_answer_ttl(answer: &[u8]) -> Option<u32> {
     min_ttl
 }
 
-/// Run the bridge: accept rewritten TCP connections on `listener`, answer DNS requests.
+/// Build an inbound IPv6/UDP reply to a captured DNS query (same idea as
+/// [`build_udp_reply`] for IPv6).
+#[must_use]
+pub fn build_udp_reply_v6(packet: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 17 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if payload_len < 8 || 40 + payload_len > packet.len() {
+        return None;
+    }
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&packet[8..24]);
+    dst.copy_from_slice(&packet[24..40]);
+    let source_port = [packet[40], packet[41]];
+    let dest_port = [packet[42], packet[43]];
+    let udp_len = 8 + answer.len();
+    if udp_len > 65_535 {
+        return None;
+    }
+    let total = 40 + udp_len;
+    let mut out = vec![0u8; total];
+    out[..40].copy_from_slice(&packet[..40]);
+    out[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    out[6] = 17;
+    out[7] = 64;
+    out[8..24].copy_from_slice(&dst);
+    out[24..40].copy_from_slice(&src);
+    out[40..42].copy_from_slice(&dest_port);
+    out[42..44].copy_from_slice(&source_port);
+    out[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    out[46..48].copy_from_slice(&[0, 0]);
+    out[48..].copy_from_slice(answer);
+    let mut pseudo = Vec::with_capacity(40 + udp_len);
+    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&out[40..]);
+    let mut checksum = checksum(&pseudo);
+    if checksum == 0 {
+        checksum = 0xFFFF;
+    }
+    out[46..48].copy_from_slice(&checksum.to_be_bytes());
+    Some(out)
+}
+
+/// Parse a captured outbound UDP DNS IPv6 packet into a DnsRequest.
+#[must_use]
+pub fn parse_dns_packet_v6(packet: &[u8]) -> Option<DnsRequest> {
+    if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 17 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    if payload_len < 8 + 12 || 40 + payload_len > packet.len() {
+        return None;
+    }
+    let udp_len = usize::from(u16::from_be_bytes([packet[44], packet[45]]));
+    if udp_len < 8 + 12 || 40 + udp_len > packet.len() {
+        return None;
+    }
+    Some(DnsRequest {
+        packet: packet.to_vec(),
+        query: packet[48..40 + udp_len].to_vec(),
+    })
+}
+
+/// Run the bridge: accept rewritten TCP connections on the listeners, answer DNS requests.
 pub async fn run(
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
     tunnel: Arc<Tunnel>,
     ports: Arc<PortMap>,
     mut dns_rx: mpsc::UnboundedReceiver<DnsRequest>,
@@ -312,7 +414,7 @@ pub async fn run(
             let key = dns_question_key(&request.query);
             let now = std::time::Instant::now();
             let answer = match key.as_deref().and_then(|k| cache.get(k, now)) {
-                Some(cached) => cached,
+                Some(cached) => rebind_answer(&request.query, cached),
                 None => match dns_tunnel.resolve(&request.query).await {
                     Ok(answer) => {
                         if let Some(k) = key {
@@ -320,24 +422,42 @@ pub async fn run(
                         }
                         answer
                     }
-                    Err(_) => continue,
+                    Err(_) => match servfail_for(&request.query) {
+                        Some(failure) => failure,
+                        None => continue,
+                    },
                 },
             };
-            if let Some(reply) = build_udp_reply(&request.packet, &answer) {
+            let reply = if request.packet.first().is_some_and(|byte| byte >> 4 == 6) {
+                build_udp_reply_v6(&request.packet, &answer)
+            } else {
+                build_udp_reply(&request.packet, &answer)
+            };
+            if let Some(reply) = reply {
                 let _ = inject_tx.send(reply);
             }
         }
     });
-    loop {
-        let Ok((stream, peer)) = listener.accept().await else {
-            break;
-        };
+    // One accept loop per listener (IPv4 and IPv6); JoinSet aborts them when the
+    // bridge task is aborted or dropped.
+    let mut set = tokio::task::JoinSet::new();
+    for listener in listeners {
         let tunnel = Arc::clone(&tunnel);
         let ports = Arc::clone(&ports);
-        tokio::spawn(async move {
-            handle_connection(stream, peer, tunnel, ports).await;
+        set.spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    break;
+                };
+                let tunnel = Arc::clone(&tunnel);
+                let ports = Arc::clone(&ports);
+                tokio::spawn(async move {
+                    handle_connection(stream, peer, tunnel, ports).await;
+                });
+            }
         });
     }
+    while set.join_next().await.is_some() {}
 }
 
 async fn handle_connection(
@@ -530,6 +650,61 @@ mod tests {
             cache.get(&key, now + std::time::Duration::from_secs(31)),
             None
         );
+    }
+
+    #[test]
+    fn cached_answers_are_rebound_to_the_new_query() {
+        let query = [
+            0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+            b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+        let old_answer = [
+            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+            b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+        let bound = rebind_answer(&query, old_answer.to_vec());
+        assert_eq!(&bound[..2], &[0xAB, 0xCD]);
+    }
+
+    #[test]
+    fn servfail_keeps_the_id_and_sets_rcode_2() {
+        let query = [
+            0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+            b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+        let failure = servfail_for(&query).expect("servfail");
+        assert_eq!(&failure[..2], &[0xAB, 0xCD]);
+        assert_eq!(failure[2] & 0x80, 0x80);
+        assert_eq!(failure[3] & 0x0F, 0x02);
+        assert_eq!(&failure[12..], &query[12..]);
+    }
+
+    #[test]
+    fn ipv6_dns_reply_swaps_addresses_and_fixes_checksum() {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&20u16.to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        packet[24..40].copy_from_slice(&[
+            0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ]);
+        packet.extend_from_slice(&53000u16.to_be_bytes());
+        packet.extend_from_slice(&53u16.to_be_bytes());
+        packet.extend_from_slice(&20u16.to_be_bytes());
+        packet.extend_from_slice(&[0, 0]);
+        packet.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let answer = [0xAAu8; 16];
+        let reply = build_udp_reply_v6(&packet, &answer).expect("reply");
+        assert_eq!(reply.len(), 40 + 8 + 16);
+        assert_eq!(reply[0] >> 4, 6);
+        assert_eq!(u16::from_be_bytes([reply[4], reply[5]]), 24);
+        assert_eq!(&reply[8..24], &packet[24..40]);
+        assert_eq!(&reply[24..40], &packet[8..24]);
+        assert_eq!(u16::from_be_bytes([reply[40], reply[41]]), 53);
+        assert_eq!(u16::from_be_bytes([reply[42], reply[43]]), 53000);
+        assert_eq!(&reply[48..], &answer);
     }
 
     #[test]
