@@ -591,7 +591,22 @@ mod platform {
                     kill_switch: ui.check_kill,
                     auto_start: ui.check_auto,
                 };
-                let _ = save_to(&ui.config_path, &config);
+                let previous = ui.app.config();
+                let was_enabled = previous.auto_start && !previous.server_url.is_empty();
+                if crate::autostart::reconcile(config.auto_start).is_err() {
+                    ui.error = Some(text::ERROR_STARTUP);
+                    invalidate(ui.hwnd);
+                    return;
+                }
+                if save_to(&ui.config_path, &config).is_err() {
+                    ui.error = Some(if crate::autostart::reconcile(was_enabled).is_ok() {
+                        text::ERROR_SAVE
+                    } else {
+                        text::ERROR_STARTUP
+                    });
+                    invalidate(ui.hwnd);
+                    return;
+                }
                 ui.app.update_config(config);
                 close_settings(ui);
             }
@@ -771,7 +786,16 @@ mod platform {
                     if let Some(mut tray) = ui.tray.take() {
                         tray.remove();
                     }
-                    ui.app.shutdown();
+                    if !ui.app.shutdown() {
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                                std::ptr::null_mut(),
+                                wide(text::ERROR_POLICY).as_ptr(),
+                                wide(text::APP_NAME).as_ptr(),
+                                0x10,
+                            );
+                        }
+                    }
                     ui.fonts.destroy();
                 });
                 unsafe {
@@ -822,6 +846,18 @@ mod platform {
 
     /// Start the desktop application and block until it exits.
     pub fn run() {
+        if let Ok(exe) = std::env::current_exe()
+            && crate::update::apply_pending_update(&crate::update::update_dir(), &exe).is_err()
+        {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    std::ptr::null_mut(),
+                    wide(crate::text::ERROR_UPDATE).as_ptr(),
+                    wide(text::APP_NAME).as_ptr(),
+                    0x10,
+                );
+            }
+        }
         let path = config_path();
         let config = load_from(&path);
         let config_default_kill = config.kill_switch;

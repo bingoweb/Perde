@@ -2,14 +2,14 @@
 //! and the kill switch.
 
 use crate::autostart;
-use crate::bridge::{self, DnsRequest, PortMap};
+use crate::bridge::{self, PortMap};
 use crate::capture::Capture;
 use crate::config::Config;
 use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
 use crate::tunnel::Tunnel;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 /// Delay between automatic connection attempts after a failure.
@@ -53,7 +53,6 @@ pub struct App {
     model: Model,
     tunnel: Option<Arc<Tunnel>>,
     runtime: Option<tokio::runtime::Runtime>,
-    tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
     kill_switch: KillSwitch,
     wants_connected: bool,
@@ -65,18 +64,12 @@ pub struct App {
 /// Running capture + bridge for the lifetime of one connected tunnel.
 struct Traffic {
     capture: Capture,
-    dns_tx: tokio::sync::mpsc::UnboundedSender<DnsRequest>,
     bridge: tokio::task::JoinHandle<()>,
 }
 
 impl App {
-    /// Build the app state with the given configuration. A staged update from the
-    /// previous run is applied to the executable before anything else.
     pub fn new(config: Config) -> Self {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = crate::update::apply_pending_update(&crate::update::update_dir(), &exe);
-        }
-        let (tx, rx) = channel();
+        let (_, rx) = channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -88,7 +81,6 @@ impl App {
             model: Model::new(),
             tunnel: None,
             runtime: Some(runtime),
-            tx,
             rx,
             kill_switch,
             wants_connected: false,
@@ -105,9 +97,18 @@ impl App {
 
     /// Replace the stored configuration (after the settings form was saved).
     pub fn update_config(&mut self, config: Config) {
+        let reconnect = self.wants_connected
+            && (self.config.server_url != config.server_url || self.config.token != config.token);
+        if reconnect {
+            self.disconnect();
+        }
         self.kill_switch.set_enabled(config.kill_switch);
         self.config = config;
-        self.sync_kill_switch();
+        if reconnect {
+            self.connect();
+        } else {
+            self.sync_kill_switch();
+        }
     }
 
     #[must_use]
@@ -124,6 +125,9 @@ impl App {
     /// error while failed, empty otherwise.
     #[must_use]
     pub fn detail_line(&self) -> String {
+        if !self.kill_switch.verified() {
+            return crate::text::ERROR_POLICY.to_owned();
+        }
         match self.model.state() {
             ConnectionState::Connected => {
                 let Some(tunnel) = &self.tunnel else {
@@ -133,7 +137,7 @@ impl App {
                 let frames = tunnel.stats().frames_sent;
                 format!(
                     "{} · {} · {} çerçeve",
-                    url_host(&self.config.server_url),
+                    url_host(tunnel.endpoint()),
                     tls,
                     frames
                 )
@@ -159,14 +163,9 @@ impl App {
     /// Startup hook: install the logon task when the config is complete, connect,
     /// and block outbound traffic until the tunnel is up.
     pub fn start(&mut self) {
-        if self.config.auto_start && self.config_complete() {
-            if !autostart::is_installed()
-                && let Ok(exe) = std::env::current_exe()
-            {
-                let _ = autostart::install(&exe);
-            }
-        } else {
-            let _ = autostart::remove();
+        let _ = autostart::reconcile(self.config.auto_start && self.config_complete());
+        if !self.config.kill_switch {
+            self.kill_switch.restore();
         }
         if self.config_complete() {
             self.connect();
@@ -227,7 +226,13 @@ impl App {
         self.last_error = None;
         self.last_attempt = Some(Instant::now());
         self.sync_kill_switch();
-        let tx = self.tx.clone();
+        if !self.kill_switch.verified() {
+            self.model.apply(Event::Failed);
+            return;
+        }
+        // A new receiver isolates the current attempt from delayed previous results.
+        let (tx, rx) = channel();
+        self.rx = rx;
         let url = self.config.server_url.clone();
         let token = self.config.token.clone();
         self.rt().spawn(async move {
@@ -245,12 +250,12 @@ impl App {
     /// Close the tunnel and return to the disconnected state.
     pub fn disconnect(&mut self) {
         self.wants_connected = false;
+        self.model.apply(Event::DisconnectRequested);
+        self.sync_kill_switch();
         self.stop_traffic();
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }
-        self.model.apply(Event::DisconnectRequested);
-        self.sync_kill_switch();
     }
 
     /// Primary button: connect when idle, disconnect when connected.
@@ -277,9 +282,9 @@ impl App {
                                 self.sync_kill_switch();
                                 changed = true;
                             }
-                            Err(message) => {
+                            Err(_) => {
                                 tunnel.close();
-                                self.last_error = Some(message);
+                                self.last_error = Some(crate::text::ERROR_CAPTURE.to_owned());
                                 self.model.apply(Event::Failed);
                                 self.sync_kill_switch();
                                 changed = true;
@@ -303,18 +308,21 @@ impl App {
         // The relay closed the link (or the network dropped): treat it as a failure
         // so the kill switch applies and the retry loop brings the tunnel back.
         if self.model.state() == ConnectionState::Connected
-            && self
-                .tunnel
-                .as_ref()
-                .is_some_and(|tunnel| tunnel.is_closed())
+            && (self.tunnel.as_ref().is_none_or(|t| t.is_closed())
+                || self
+                    .traffic
+                    .as_ref()
+                    .is_none_or(|t| t.bridge.is_finished() || t.capture.is_finished())
+                || !self.kill_switch.verified())
         {
+            self.last_attempt = Some(Instant::now());
+            self.model.apply(Event::Failed);
+            self.sync_kill_switch();
             self.stop_traffic();
             if let Some(tunnel) = self.tunnel.take() {
                 tunnel.close();
             }
-            self.last_error = Some("tunnel connection lost".to_owned());
-            self.model.apply(Event::Failed);
-            self.sync_kill_switch();
+            self.last_error = Some(crate::text::ERROR_LOST.to_owned());
             changed = true;
         }
         if retry_due(
@@ -348,59 +356,47 @@ impl App {
             tokio::net::TcpListener::from_std(std_listener)
                 .map_err(|err| format!("bridge IPv4 listener failed: {err}"))?,
         );
-        match std::net::TcpListener::bind(("::", bridge::DEFAULT_BRIDGE_PORT)) {
-            Ok(ipv6) => {
-                if ipv6.set_nonblocking(true).is_ok()
-                    && let Ok(listener) = tokio::net::TcpListener::from_std(ipv6)
-                {
-                    listeners.push(listener);
-                }
-            }
-            Err(_) => {
-                // A machine without IPv6 cannot carry IPv6 traffic anyway.
-            }
-        }
+        let ipv6 = std::net::TcpListener::bind(("::", bridge::DEFAULT_BRIDGE_PORT))
+            .map_err(|e| e.to_string())?;
+        ipv6.set_nonblocking(true).map_err(|e| e.to_string())?;
+        listeners.push(tokio::net::TcpListener::from_std(ipv6).map_err(|e| e.to_string())?);
         let ports = Arc::new(PortMap::new());
-        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::channel(128);
+        let (inject_tx, inject_rx) = tokio::sync::mpsc::channel(128);
         let capture = Capture::start(
             bridge::DEFAULT_BRIDGE_PORT,
             tunnel.local_port(),
             Arc::clone(&ports),
-            dns_tx.clone(),
+            dns_tx,
             inject_rx,
         )?;
         let bridge_tunnel = Arc::clone(&tunnel);
         let bridge = self.rt().spawn(async move {
             bridge::run(listeners, bridge_tunnel, ports, dns_rx, inject_tx).await;
         });
-        self.traffic = Some(Traffic {
-            capture,
-            dns_tx,
-            bridge,
-        });
+        self.traffic = Some(Traffic { capture, bridge });
         Ok(())
     }
 
     fn stop_traffic(&mut self) {
         if let Some(mut traffic) = self.traffic.take() {
-            traffic.capture.stop();
             traffic.bridge.abort();
-            drop(traffic.dns_tx);
+            traffic.capture.stop();
         }
     }
 
     /// Close the tunnel on exit and remove the firewall rules it created.
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) -> bool {
         self.wants_connected = false;
         self.stop_traffic();
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }
-        killswitch::remove_all();
+        let restored = killswitch::remove_all();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+        restored
     }
 }
 

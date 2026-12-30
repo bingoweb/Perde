@@ -60,6 +60,13 @@ pub const ERROR_SERVER_URL: &str = "Sunucu adresi geçersiz.";
 /// Validation error for the token field.
 pub const ERROR_TOKEN_EMPTY: &str = "Tünel anahtarı boş olamaz.";
 
+pub const ERROR_SAVE: &str = "Ayarlar kaydedilemedi.";
+pub const ERROR_STARTUP: &str = "Otomatik başlatma ayarı uygulanamadı.";
+pub const ERROR_POLICY: &str = "Güvenlik duvarı ayarları doğrulanamadı.";
+pub const ERROR_CAPTURE: &str = "Trafik yakalama başlatılamadı.";
+pub const ERROR_LOST: &str = "Bağlantı kesildi.";
+pub const ERROR_UPDATE: &str = "Güncelleme uygulanamadı.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

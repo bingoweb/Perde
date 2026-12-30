@@ -15,12 +15,12 @@ if ($LASTEXITCODE -ne 0) { Write-Host "cargo fmt --check: failed (exit $LASTEXIT
 
 if (-not $Hizli) {
     Write-Host '== cargo clippy'
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --locked --workspace --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { Write-Host "cargo clippy: failed (exit $LASTEXITCODE)"; exit $LASTEXITCODE }
 }
 
 Write-Host '== cargo test'
-cargo test --workspace
+cargo test --locked --workspace
 if ($LASTEXITCODE -ne 0) { Write-Host "cargo test: failed (exit $LASTEXITCODE)"; exit $LASTEXITCODE }
 
 Write-Host '== modern-tara'

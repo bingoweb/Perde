@@ -111,6 +111,7 @@ fn parse(text: &str) -> Option<Config> {
     let object = value.as_object()?;
     let server_url = object.get("server_url")?.as_str()?.to_owned();
     let token = object.get("token")?.as_str()?.to_owned();
+    validate(&server_url, &token).ok()?;
     // Files written before the switches existed load with both switches on.
     let kill_switch = object
         .get("kill_switch")
@@ -140,11 +141,42 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), String> {
         "auto_start": config.auto_start,
     });
     let pretty = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
-    std::fs::write(path, pretty).map_err(|err| err.to_string())
+    validate(&config.server_url, &config.token).map_err(|e| e.message().to_owned())?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&temp).map_err(|e| e.to_string())?;
+    let result =
+        std::io::Write::write_all(&mut file, pretty.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    result
+        .and_then(|_| std::fs::rename(&temp, path))
+        .map_err(|err| {
+            let _ = std::fs::remove_file(temp);
+            err.to_string()
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_save_keeps_the_existing_file() {
+        let dir = std::env::temp_dir().join(format!("perde-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let config = super::Config {
+            server_url: "wss://example.org".into(),
+            token: "local".into(),
+            ..Default::default()
+        };
+        super::save_to(&path, &config).unwrap();
+        assert!(super::save_to(&path, &super::Config::default()).is_err());
+        assert_eq!(super::load_from(&path), config);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_saved_config_is_rejected() {
+        assert!(super::parse(r#"{"server_url":"ws://invalid","token":"x"}"#).is_none());
+    }
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/perde-core", "crates/perde-client", "crates/perde-relay"]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -21,7 +21,7 @@ rustls = "0.23.49"
 tokio-rustls = "0.26.6"
 webpki-roots = "1.0.12"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
-windivert = "0.6.0"
+windivert-sys = "=0.10.0"
 ed25519-dalek = "3.0.0"
 base64 = "0.23.1"
 ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }

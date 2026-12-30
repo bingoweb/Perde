@@ -16,16 +16,14 @@ fn main() {
     let out = std::path::PathBuf::from(&out_dir);
     let profile_dir = out
         .ancestors()
-        .nth(4)
+        .find(|path| path.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
         .map(std::path::Path::to_path_buf)
         .unwrap_or(out);
     for name in ["WinDivert.dll", "WinDivert64.sys"] {
         let source = resources.join(name);
-        if source.exists() {
-            let target = profile_dir.join(name);
-            if let Err(err) = std::fs::copy(&source, &target) {
-                println!("cargo:warning=cannot copy {name} beside the binary: {err}");
-            }
-        }
+        let target = profile_dir.join(name);
+        std::fs::copy(&source, &target)
+            .unwrap_or_else(|err| panic!("cannot copy {name} beside the binary: {err}"));
     }
 }

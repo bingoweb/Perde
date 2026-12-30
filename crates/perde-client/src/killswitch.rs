@@ -4,26 +4,16 @@
 //! would also block the tunnel itself. Instead the default outbound policy of
 //! every profile is switched to "block", and two allow rules keep Perde itself
 //! (so it can reach the relay) and loopback (so the local bridge works) open.
-//! Lifting restores the Windows default policy (`blockinbound,allowoutbound`)
-//! and removes the allow rules.
-//!
-//! Command vectors are pure and tested everywhere; real `netsh` calls run only
-//! when execution is enabled by the desktop entry point, so tests and library
-//! users never touch the machine's firewall.
+//! Preserve each local profile's original outbound setting across restarts.
+//! Inbound policy is never modified.
 
 use crate::model::ConnectionState;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Allow rule names.
-pub const RULE_PROGRAM: &str = "Perde Kill Switch Program";
-pub const RULE_LOOPBACK: &str = "Perde Kill Switch Loopback";
-
-/// Executable used for firewall rule commands.
-pub const NETSH: &str = "netsh.exe";
+const POLICY: &str = include_str!("policy.ps1");
 
 static EXECUTION_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Allow real `netsh` calls (called once by the desktop entry point).
 pub fn set_execution_enabled(enabled: bool) {
     EXECUTION_ENABLED.store(enabled, Ordering::Relaxed);
 }
@@ -32,132 +22,30 @@ fn enabled() -> bool {
     EXECUTION_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Arguments that allow the Perde executable itself outbound while blocked.
-pub fn program_args(exe: &std::path::Path) -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-        "add".to_owned(),
-        "rule".to_owned(),
-        format!("name={RULE_PROGRAM}"),
-        "dir=out".to_owned(),
-        "action=allow".to_owned(),
-        "profile=any".to_owned(),
-        "enable=yes".to_owned(),
-        format!("program={}", exe.display()),
-    ]
-}
-
-/// Arguments that allow loopback outbound while blocked.
-pub fn loopback_args() -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-        "add".to_owned(),
-        "rule".to_owned(),
-        format!("name={RULE_LOOPBACK}"),
-        "dir=out".to_owned(),
-        "action=allow".to_owned(),
-        "profile=any".to_owned(),
-        "enable=yes".to_owned(),
-        "remoteip=127.0.0.0/8,::1".to_owned(),
-    ]
-}
-
-/// Arguments that delete the program allow rule.
-pub fn delete_program_args() -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-        "delete".to_owned(),
-        "rule".to_owned(),
-        format!("name={RULE_PROGRAM}"),
-    ]
-}
-
-/// Arguments that delete the loopback allow rule.
-pub fn delete_loopback_args() -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "firewall".to_owned(),
-        "delete".to_owned(),
-        "rule".to_owned(),
-        format!("name={RULE_LOOPBACK}"),
-    ]
-}
-
-/// Arguments that switch every profile to blocking outbound traffic.
-pub fn block_policy_args() -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "set".to_owned(),
-        "allprofiles".to_owned(),
-        "firewallpolicy".to_owned(),
-        "blockinbound,blockoutbound".to_owned(),
-    ]
-}
-
-/// Arguments that restore the Windows default policy.
-pub fn restore_policy_args() -> Vec<String> {
-    vec![
-        "advfirewall".to_owned(),
-        "set".to_owned(),
-        "allprofiles".to_owned(),
-        "firewallpolicy".to_owned(),
-        "blockinbound,allowoutbound".to_owned(),
-    ]
-}
-
 /// Should outbound traffic be blocked for this state?
 #[must_use]
 pub fn desired_block(enabled: bool, state: ConnectionState) -> bool {
     enabled && !state.is_connected()
 }
 
-fn run_hidden(args: &[String]) -> Result<bool, String> {
-    if !enabled() {
-        return Err("execution disabled".to_owned());
-    }
-    let mut command = std::process::Command::new(NETSH);
-    command.args(args).stdin(std::process::Stdio::null());
+fn apply_policy(block: bool) -> std::io::Result<bool> {
+    let system = std::env::var_os("SystemRoot")
+        .ok_or_else(|| std::io::Error::other("missing system root"))?;
+    let mut cmd = std::process::Command::new(
+        std::path::PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashes when netsh runs.
-        command.creation_flags(0x0800_0000);
+        cmd.creation_flags(0x0800_0000);
     }
-    let status = command.status().map_err(|err| err.to_string())?;
-    Ok(status.success())
-}
-
-fn add_rules() -> Result<(), String> {
-    // Allow rules first, then the block policy: the tunnel itself stays reachable.
-    if !run_hidden(&loopback_args())? {
-        return Err("loopback rule failed".to_owned());
-    }
-    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-    if !run_hidden(&program_args(&exe))? {
-        let _ = run_hidden(&delete_loopback_args());
-        return Err("program rule failed".to_owned());
-    }
-    if !run_hidden(&block_policy_args())? {
-        let _ = run_hidden(&restore_policy_args());
-        let _ = run_hidden(&delete_program_args());
-        let _ = run_hidden(&delete_loopback_args());
-        return Err("block policy failed".to_owned());
-    }
-    Ok(())
-}
-
-fn delete_rules() -> Result<(), String> {
-    // Restore the default policy first so the machine is never left blocked.
-    let restored = run_hidden(&restore_policy_args())?;
-    let first = run_hidden(&delete_program_args())?;
-    let second = run_hidden(&delete_loopback_args())?;
-    if !restored && !first && !second {
-        return Err("policy not restored".to_owned());
-    }
-    Ok(())
+    Ok(cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command", POLICY])
+        .env("PERDE_POLICY", if block { "block" } else { "restore" })
+        .env("PERDE_BINARY", std::env::current_exe()?)
+        .stdin(std::process::Stdio::null())
+        .status()?
+        .success())
 }
 
 /// Kill switch state machine.
@@ -165,6 +53,7 @@ fn delete_rules() -> Result<(), String> {
 pub struct KillSwitch {
     enabled: bool,
     applied: bool,
+    uncertain: bool,
 }
 
 impl Default for KillSwitch {
@@ -172,6 +61,7 @@ impl Default for KillSwitch {
         Self {
             enabled: true,
             applied: false,
+            uncertain: false,
         }
     }
 }
@@ -204,43 +94,42 @@ impl KillSwitch {
         exec: &mut impl FnMut(bool) -> bool,
     ) -> bool {
         let want = desired_block(self.enabled, state);
-        if want == self.applied {
+        if want == self.applied && !self.uncertain {
             return false;
         }
         if exec(want) {
             self.applied = want;
+            self.uncertain = false;
             true
         } else {
+            self.uncertain = true;
             false
         }
     }
 
+    pub fn restore(&mut self) {
+        self.uncertain = !remove_all();
+        if !self.uncertain {
+            self.applied = false;
+        }
+    }
+
+    pub fn verified(&self) -> bool {
+        !self.uncertain
+    }
+
     /// Sync with the real firewall (no-op unless execution is enabled).
     pub fn sync(&mut self, state: ConnectionState) -> bool {
-        self.sync_with(state, &mut real_exec)
+        enabled() && self.sync_with(state, &mut real_exec)
     }
 }
 
 fn real_exec(block: bool) -> bool {
-    if !enabled() {
-        return false;
-    }
-    if block {
-        add_rules().is_ok()
-    } else {
-        delete_rules().is_ok() || true
-    }
+    apply_policy(block).unwrap_or(false)
 }
 
-/// Remove every rule this program created and restore the default policy
-/// (on exit or uninstall).
-pub fn remove_all() {
-    if !enabled() {
-        return;
-    }
-    let _ = run_hidden(&restore_policy_args());
-    let _ = run_hidden(&delete_program_args());
-    let _ = run_hidden(&delete_loopback_args());
+pub fn remove_all() -> bool {
+    !enabled() || real_exec(false)
 }
 
 #[cfg(test)]
@@ -249,47 +138,33 @@ mod tests {
 
     #[test]
     fn block_policy_blocks_outbound_on_every_profile() {
-        assert_eq!(
-            block_policy_args(),
-            [
-                "advfirewall",
-                "set",
-                "allprofiles",
-                "firewallpolicy",
-                "blockinbound,blockoutbound",
-            ]
-        );
-        assert_eq!(
-            restore_policy_args().last().unwrap(),
-            "blockinbound,allowoutbound"
-        );
+        assert!(POLICY.contains("DefaultOutboundAction Block"));
+        assert!(POLICY.contains("DefaultOutboundAction $entry.Action"));
+        assert!(!POLICY.contains("DefaultInboundAction"));
     }
 
     #[test]
     fn allow_rules_keep_perde_and_loopback_open() {
-        let exe = std::path::Path::new("C:\\Program Files\\Perde\\perde-client.exe");
-        let program = program_args(exe);
-        assert!(program.contains(&"action=allow".to_owned()));
-        assert!(program.contains(&"dir=out".to_owned()));
-        assert!(program.contains(&"program=C:\\Program Files\\Perde\\perde-client.exe".to_owned()));
-        assert!(program.contains(&format!("name={RULE_PROGRAM}")));
-        let loopback = loopback_args();
-        assert!(loopback.contains(&"action=allow".to_owned()));
-        assert!(loopback.contains(&"remoteip=127.0.0.0/8,::1".to_owned()));
-        assert!(loopback.contains(&format!("name={RULE_LOOPBACK}")));
+        assert!(POLICY.contains("-Program $env:PERDE_BINARY"));
+        assert!(POLICY.contains("127.0.0.0/8"));
+        assert!(POLICY.contains("::1"));
     }
 
     #[test]
     fn delete_commands_name_both_rules() {
-        assert_eq!(
-            delete_program_args().last().unwrap(),
-            "name=Perde Kill Switch Program"
-        );
-        assert_eq!(
-            delete_loopback_args().last().unwrap(),
-            "name=Perde Kill Switch Loopback"
-        );
-        assert_eq!(NETSH, "netsh.exe");
+        assert!(POLICY.contains("Perde Kill Switch Program"));
+        assert!(POLICY.contains("Perde Kill Switch Loopback"));
+        assert!(POLICY.contains("Remove-NetFirewallRule"));
+    }
+
+    #[test]
+    fn failed_restore_must_be_retried() {
+        let mut ks = KillSwitch::new();
+        ks.sync_with(ConnectionState::Connecting, &mut |_| true);
+        assert!(!ks.sync_with(ConnectionState::Connected, &mut |_| false));
+        assert!(!ks.verified() && ks.applied());
+        assert!(ks.sync_with(ConnectionState::Connected, &mut |_| true));
+        assert!(ks.verified() && !ks.applied());
     }
 
     #[test]

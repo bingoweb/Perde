@@ -105,8 +105,8 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
             listeners.push(listener);
         }
         let ports = std::sync::Arc::new(crate::bridge::PortMap::new());
-        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::channel(128);
+        let (inject_tx, inject_rx) = tokio::sync::mpsc::channel(128);
         let mut capture = match crate::capture::Capture::start(
             crate::bridge::DEFAULT_BRIDGE_PORT,
             tunnel.local_port(),
