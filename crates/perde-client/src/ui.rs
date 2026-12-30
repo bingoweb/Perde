@@ -17,10 +17,10 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, Ellipse, EndPaint, FF_SWISS, FillRect, HBRUSH, HDC, HFONT, InvalidateRect,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT, UpdateWindow,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_SWISS, FillRect, HBRUSH, HDC, HFONT,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -29,11 +29,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, GetClientRect,
     GetCursorPos, GetMessageW, GetWindowTextW, IDC_ARROW, IDI_APPLICATION, LoadCursorW, LoadIconW,
     MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT,
-    WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowPos, SetWindowTextW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 const COLOR_BG: u32 = 0x0017_1412;
@@ -51,6 +51,13 @@ const MENU_EXIT: usize = 3;
 const EDIT_URL_Y: i32 = 62;
 const EDIT_TOKEN_Y: i32 = 110;
 const EDIT_HEIGHT: i32 = 26;
+
+/// Client-area height of the settings screen (two extra checkbox rows).
+const SETTINGS_HEIGHT: i32 = 350;
+/// Top of the two checkbox rows in the settings screen.
+const KILL_ROW_Y: i32 = 150;
+const AUTO_ROW_Y: i32 = 182;
+const CHECKBOX_SIZE: i32 = 16;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -103,6 +110,7 @@ struct Fonts {
     title: HFONT,
     body: HFONT,
     bold: HFONT,
+    small: HFONT,
 }
 
 impl Fonts {
@@ -111,6 +119,7 @@ impl Fonts {
             title: make_font(-22, 600, "Segoe UI Variable Display"),
             body: make_font(-14, 400, "Segoe UI Variable Text"),
             bold: make_font(-14, 600, "Segoe UI Variable Text"),
+            small: make_font(-12, 400, "Segoe UI Variable Text"),
         }
     }
 
@@ -119,6 +128,7 @@ impl Fonts {
             DeleteObject(self.title);
             DeleteObject(self.body);
             DeleteObject(self.bold);
+            DeleteObject(self.small);
         }
     }
 }
@@ -141,6 +151,8 @@ struct Ui {
     visible: bool,
     tooltip: &'static str,
     fonts: Fonts,
+    check_kill: bool,
+    check_auto: bool,
 }
 
 thread_local! {
@@ -245,18 +257,71 @@ fn settings_link_rect(rc: &RECT) -> RECT {
 fn save_rect() -> RECT {
     RECT {
         left: MARGIN,
-        top: WINDOW_HEIGHT - MARGIN - BUTTON_HEIGHT,
+        top: SETTINGS_HEIGHT - MARGIN - BUTTON_HEIGHT,
         right: 190,
-        bottom: WINDOW_HEIGHT - MARGIN,
+        bottom: SETTINGS_HEIGHT - MARGIN,
     }
 }
 
 fn cancel_rect() -> RECT {
     RECT {
         left: 202,
-        top: WINDOW_HEIGHT - MARGIN - BUTTON_HEIGHT,
+        top: SETTINGS_HEIGHT - MARGIN - BUTTON_HEIGHT,
         right: WINDOW_WIDTH - MARGIN,
-        bottom: WINDOW_HEIGHT - MARGIN,
+        bottom: SETTINGS_HEIGHT - MARGIN,
+    }
+}
+
+fn check_row(y: i32) -> RECT {
+    RECT {
+        left: MARGIN,
+        top: y - 4,
+        right: WINDOW_WIDTH - MARGIN,
+        bottom: y + 24,
+    }
+}
+
+fn checkbox_rect(y: i32) -> RECT {
+    RECT {
+        left: MARGIN,
+        top: y,
+        right: MARGIN + CHECKBOX_SIZE,
+        bottom: y + CHECKBOX_SIZE,
+    }
+}
+
+unsafe fn draw_checkbox(hdc: HDC, y: i32, checked: bool, label: &str, font: HFONT) {
+    unsafe {
+        let box_rect = checkbox_rect(y);
+        fill(hdc, &box_rect, COLOR_SURFACE);
+        let border = CreateSolidBrush(COLOR_BORDER);
+        let old = SelectObject(hdc, border);
+        windows_sys::Win32::Graphics::Gdi::FrameRect(hdc, &raw const box_rect, border);
+        SelectObject(hdc, old);
+        DeleteObject(border);
+        if checked {
+            let inner = RECT {
+                left: box_rect.left + 4,
+                top: box_rect.top + 4,
+                right: box_rect.right - 4,
+                bottom: box_rect.bottom - 4,
+            };
+            fill(hdc, &inner, COLOR_ACCENT);
+        }
+        let label_rect = RECT {
+            left: MARGIN + CHECKBOX_SIZE + 10,
+            top: y - 2,
+            right: WINDOW_WIDTH - MARGIN,
+            bottom: y + CHECKBOX_SIZE + 2,
+        };
+        draw_text(
+            hdc,
+            &label_rect,
+            label,
+            COLOR_TEXT,
+            font,
+            DT_SINGLELINE | DT_VCENTER,
+        );
     }
 }
 
@@ -264,7 +329,7 @@ fn inside(rect: &RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
-unsafe fn paint_main(hdc: HDC, rc: &RECT, state: ConnectionState, fonts: &Fonts) {
+unsafe fn paint_main(hdc: HDC, rc: &RECT, state: ConnectionState, detail: &str, fonts: &Fonts) {
     unsafe {
         let title_rect = RECT {
             left: MARGIN,
@@ -317,12 +382,36 @@ unsafe fn paint_main(hdc: HDC, rc: &RECT, state: ConnectionState, fonts: &Fonts)
             DT_SINGLELINE | DT_VCENTER,
         );
 
+        if !detail.is_empty() {
+            let detail_rect = RECT {
+                left: MARGIN,
+                top: 84,
+                right: rc.right - MARGIN,
+                bottom: 102,
+            };
+            draw_text(
+                hdc,
+                &detail_rect,
+                detail,
+                COLOR_MUTED,
+                fonts.small,
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
+
         let button = primary_rect(rc);
         draw_button(hdc, &button, state.button_label(), true, fonts.bold);
     }
 }
 
-unsafe fn paint_settings(hdc: HDC, rc: &RECT, error: Option<&'static str>, fonts: &Fonts) {
+unsafe fn paint_settings(
+    hdc: HDC,
+    rc: &RECT,
+    error: Option<&'static str>,
+    check_kill: bool,
+    check_auto: bool,
+    fonts: &Fonts,
+) {
     unsafe {
         let heading = RECT {
             left: MARGIN,
@@ -368,12 +457,27 @@ unsafe fn paint_settings(hdc: HDC, rc: &RECT, error: Option<&'static str>, fonts
             DT_SINGLELINE,
         );
 
+        draw_checkbox(
+            hdc,
+            KILL_ROW_Y,
+            check_kill,
+            text::LABEL_KILL_SWITCH,
+            fonts.body,
+        );
+        draw_checkbox(
+            hdc,
+            AUTO_ROW_Y,
+            check_auto,
+            text::LABEL_AUTO_START,
+            fonts.body,
+        );
+
         if let Some(message) = error {
             let error_rect = RECT {
                 left: MARGIN,
-                top: 140,
+                top: 212,
                 right: rc.right - MARGIN,
-                bottom: 160,
+                bottom: 232,
             };
             draw_text(
                 hdc,
@@ -398,8 +502,13 @@ unsafe fn paint(hwnd: HWND) {
         GetClientRect(hwnd, &raw mut rc);
         fill(hdc, &rc, COLOR_BG);
         with_ui(|ui| match ui.screen {
-            Screen::Main => paint_main(hdc, &rc, ui.app.state(), &ui.fonts),
-            Screen::Settings => paint_settings(hdc, &rc, ui.error, &ui.fonts),
+            Screen::Main => {
+                let detail = ui.app.detail_line();
+                paint_main(hdc, &rc, ui.app.state(), &detail, &ui.fonts);
+            }
+            Screen::Settings => {
+                paint_settings(hdc, &rc, ui.error, ui.check_kill, ui.check_auto, &ui.fonts)
+            }
         });
         EndPaint(hwnd, &raw const ps);
     }
@@ -413,12 +522,38 @@ fn show_edits(ui: &Ui, show: bool) {
     }
 }
 
+fn resize_client(hwnd: HWND, client_height: i32) {
+    unsafe {
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: WINDOW_WIDTH,
+            bottom: client_height,
+        };
+        AdjustWindowRect(&raw mut frame, style, 0);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            frame.right - frame.left,
+            frame.bottom - frame.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    invalidate(hwnd);
+}
+
 fn open_settings(ui: &mut Ui) {
     ui.screen = Screen::Settings;
     ui.error = None;
     let config = ui.app.config().clone();
+    ui.check_kill = config.kill_switch;
+    ui.check_auto = config.auto_start;
     set_text(ui.edit_url, &config.server_url);
     set_text(ui.edit_token, &config.token);
+    resize_client(ui.hwnd, SETTINGS_HEIGHT);
     show_edits(ui, true);
     unsafe {
         SetFocus(ui.edit_url);
@@ -430,10 +565,11 @@ fn close_settings(ui: &mut Ui) {
     show_edits(ui, false);
     ui.screen = Screen::Main;
     ui.error = None;
-    invalidate(ui.hwnd);
+    resize_client(ui.hwnd, WINDOW_HEIGHT);
     unsafe {
         SetFocus(ui.hwnd);
     }
+    invalidate(ui.hwnd);
 }
 
 fn save_settings(ui: &mut Ui) {
@@ -448,7 +584,8 @@ fn save_settings(ui: &mut Ui) {
             let config = Config {
                 server_url,
                 token,
-                ..ui.app.config().clone()
+                kill_switch: ui.check_kill,
+                auto_start: ui.check_auto,
             };
             let _ = save_to(&ui.config_path, &config);
             ui.app.update_config(config);
@@ -490,6 +627,12 @@ fn on_click(x: i32, y: i32) {
                     save_settings(ui);
                 } else if inside(&cancel_rect(), x, y) {
                     close_settings(ui);
+                } else if inside(&check_row(KILL_ROW_Y), x, y) {
+                    ui.check_kill = !ui.check_kill;
+                    invalidate(ui.hwnd);
+                } else if inside(&check_row(AUTO_ROW_Y), x, y) {
+                    ui.check_auto = !ui.check_auto;
+                    invalidate(ui.hwnd);
                 }
             }
         }
@@ -672,6 +815,8 @@ fn create_edit(
 pub fn run() {
     let path = config_path();
     let config = load_from(&path);
+    let config_default_kill = config.kill_switch;
+    let config_default_auto = config.auto_start;
     let app = App::new(config);
     let tooltip = app.state().tooltip();
     unsafe {
@@ -745,6 +890,8 @@ pub fn run() {
                 visible: true,
                 tooltip,
                 fonts,
+                check_kill: config_default_kill,
+                check_auto: config_default_auto,
             });
         });
         crate::autostart::set_execution_enabled(true);

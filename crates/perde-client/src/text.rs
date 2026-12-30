@@ -48,6 +48,12 @@ pub const TOOLTIP_CONNECTED: &str = "Perde — Bağlı";
 /// Tray tooltip while the tunnel is not connected.
 pub const TOOLTIP_DISCONNECTED: &str = "Perde — Bağlı değil";
 
+/// Settings checkbox: block outbound traffic while the tunnel is down.
+pub const LABEL_KILL_SWITCH: &str = "Bağlantı düşünce interneti kes";
+
+/// Settings checkbox: start Perde with Windows at logon.
+pub const LABEL_AUTO_START: &str = "Windows açılışında başlat";
+
 /// Validation error for the server address field.
 pub const ERROR_SERVER_URL: &str = "Sunucu adresi geçersiz.";
 
@@ -76,6 +82,8 @@ mod tests {
         assert_eq!(TRAY_EXIT, "Çıkış");
         assert_eq!(TOOLTIP_CONNECTED, "Perde — Bağlı");
         assert_eq!(TOOLTIP_DISCONNECTED, "Perde — Bağlı değil");
+        assert_eq!(LABEL_KILL_SWITCH, "Bağlantı düşünce interneti kes");
+        assert_eq!(LABEL_AUTO_START, "Windows açılışında başlat");
         assert_eq!(ERROR_SERVER_URL, "Sunucu adresi geçersiz.");
         assert_eq!(ERROR_TOKEN_EMPTY, "Tünel anahtarı boş olamaz.");
     }

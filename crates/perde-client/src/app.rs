@@ -18,7 +18,18 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Result sent from the background connection task to the UI thread.
 pub enum AppEvent {
     Connected(Arc<Tunnel>),
-    Failed,
+    Failed(String),
+}
+
+/// Extract the host from a tunnel URL for display (`wss://host:port/path` -> `host`).
+#[must_use]
+pub fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, tail)| tail);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
+    host.to_owned()
 }
 
 /// True when a failed connection should be attempted again.
@@ -47,6 +58,7 @@ pub struct App {
     kill_switch: KillSwitch,
     wants_connected: bool,
     last_attempt: Option<Instant>,
+    last_error: Option<String>,
     traffic: Option<Traffic>,
 }
 
@@ -81,6 +93,7 @@ impl App {
             kill_switch,
             wants_connected: false,
             last_attempt: None,
+            last_error: None,
             traffic: None,
         }
     }
@@ -105,6 +118,29 @@ impl App {
     #[must_use]
     pub fn tunnel(&self) -> Option<Arc<Tunnel>> {
         self.tunnel.clone()
+    }
+
+    /// Second line of the main window: tunnel facts while connected, the last
+    /// error while failed, empty otherwise.
+    #[must_use]
+    pub fn detail_line(&self) -> String {
+        match self.model.state() {
+            ConnectionState::Connected => {
+                let Some(tunnel) = &self.tunnel else {
+                    return String::new();
+                };
+                let tls = &tunnel.tls_info().version;
+                let frames = tunnel.stats().frames_sent;
+                format!(
+                    "{} · {} · {} çerçeve",
+                    url_host(&self.config.server_url),
+                    tls,
+                    frames
+                )
+            }
+            ConnectionState::Error => self.last_error.clone().unwrap_or_default(),
+            ConnectionState::Disconnected | ConnectionState::Connecting => String::new(),
+        }
     }
 
     #[must_use]
@@ -168,11 +204,13 @@ impl App {
         }
         if !self.config_complete() {
             self.model.apply(Event::ConnectRequested);
+            self.last_error = Some("config is incomplete".to_owned());
             self.model.apply(Event::Failed);
             self.sync_kill_switch();
             return;
         }
         self.model.apply(Event::ConnectRequested);
+        self.last_error = None;
         self.last_attempt = Some(Instant::now());
         self.sync_kill_switch();
         let tx = self.tx.clone();
@@ -183,8 +221,8 @@ impl App {
                 Ok(tunnel) => {
                     let _ = tx.send(AppEvent::Connected(Arc::new(tunnel)));
                 }
-                Err(_) => {
-                    let _ = tx.send(AppEvent::Failed);
+                Err(err) => {
+                    let _ = tx.send(AppEvent::Failed(err.to_string()));
                 }
             }
         });
@@ -227,9 +265,10 @@ impl App {
                         tunnel.close();
                     }
                 }
-                AppEvent::Failed => {
+                AppEvent::Failed(message) => {
                     if self.model.state() == ConnectionState::Connecting {
                         self.stop_traffic();
+                        self.last_error = Some(message);
                         self.model.apply(Event::Failed);
                         self.sync_kill_switch();
                         changed = true;
@@ -255,6 +294,9 @@ impl App {
     /// the tunnel connected without local capture.
     fn start_traffic(&mut self, tunnel: Arc<Tunnel>) {
         self.stop_traffic();
+        // poll() runs on the UI thread; entering the runtime gives from_std/spawn
+        // the reactor context they need.
+        let _guard = self.runtime.enter();
         let std_listener =
             match std::net::TcpListener::bind(("0.0.0.0", bridge::DEFAULT_BRIDGE_PORT)) {
                 Ok(listener) => listener,
@@ -327,6 +369,26 @@ mod tests {
         assert_eq!(app.state(), ConnectionState::Error);
         assert!(app.tunnel().is_none());
         assert!(!app.poll());
+        assert_eq!(app.detail_line(), "config is incomplete");
+    }
+
+    #[test]
+    fn detail_line_is_empty_when_idle_and_shows_error_text() {
+        let mut app = App::new(Config::default());
+        assert_eq!(app.detail_line(), "");
+        app.connect();
+        assert_eq!(app.state(), ConnectionState::Error);
+        assert_eq!(app.detail_line(), "config is incomplete");
+        app.disconnect();
+        assert_eq!(app.detail_line(), "");
+    }
+
+    #[test]
+    fn url_host_strips_scheme_port_and_path() {
+        assert_eq!(url_host("wss://perde.example/tunnel"), "perde.example");
+        assert_eq!(url_host("wss://perde.example:9443/tunnel"), "perde.example");
+        assert_eq!(url_host("wss://perde.example"), "perde.example");
+        assert_eq!(url_host("bare"), "bare");
     }
 
     #[test]
