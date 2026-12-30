@@ -194,6 +194,17 @@ fn dns_query_packet(id: u16, name: &str, record_type: u16) -> Vec<u8> {
     out
 }
 
+/// Uninstall cleanup (`--kaldir`): restore the original firewall policy, remove
+/// the QUIC rule and the logon task so nothing Perde changed stays behind.
+pub fn uninstall_cleanup() {
+    crate::autostart::set_execution_enabled(true);
+    crate::killswitch::set_execution_enabled(true);
+    let _ = crate::autostart::remove();
+    let _ = crate::killswitch::set_quic_block(false);
+    let restored = crate::killswitch::remove_all();
+    println!("perde --kaldir: firewall restored={restored}");
+}
+
 /// DNS diagnostic (`--dns-test`): verifies a small UDP-tunnelled answer and a
 /// TCP DNS answer that needs the stream path, both through the tunnel.
 pub fn dns_test(config_override: Option<&str>) {

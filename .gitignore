@@ -2,6 +2,7 @@ var/
 artifacts/
 node_modules/
 target/
+dist-installer/
 bin/
 obj/
 .env*

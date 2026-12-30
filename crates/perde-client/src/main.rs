@@ -19,6 +19,10 @@ fn main() {
         perde_client::smoke(seconds, config_override);
         return;
     }
+    if args.iter().any(|arg| arg == "--kaldir") {
+        perde_client::uninstall_cleanup();
+        return;
+    }
     if args.iter().any(|arg| arg == "--dns-test") {
         #[cfg(windows)]
         unsafe {

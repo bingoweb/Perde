@@ -90,6 +90,18 @@ jobs:
           cp target/release/perde-client.exe dist/perde-client.exe
           cp crates/perde-client/resources/windivert/WinDivert.dll dist/WinDivert.dll
           cp crates/perde-client/resources/windivert/WinDivert64.sys dist/WinDivert64.sys
+      - name: Install Inno Setup
+        shell: bash
+        run: |
+          if [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            choco install innosetup -y --no-progress
+          fi
+      - name: Build Windows installer
+        shell: bash
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DAppVersion=$VERSION" installer/perde.iss
+          cp "dist-installer/Perde-Setup-$VERSION.exe" dist/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: client-windows
@@ -164,7 +176,7 @@ jobs:
           else
             NOTES_ARGS=(--notes "Perde $VERSION")
           fi
-          gh release create "$TAG" dist/perde-client.exe dist/WinDivert.dll dist/WinDivert64.sys dist/perde-relay dist/manifest.json dist/manifest.json.sig --title "Perde $VERSION" "${NOTES_ARGS[@]}"
+          gh release create "$TAG" dist/perde-client.exe dist/WinDivert.dll dist/WinDivert64.sys dist/Perde-Setup-$VERSION.exe dist/perde-relay dist/manifest.json dist/manifest.json.sig --title "Perde $VERSION" "${NOTES_ARGS[@]}"
       - name: Bump patch version for the next release
         if: env.SKIP_RELEASE == '0'
         run: |

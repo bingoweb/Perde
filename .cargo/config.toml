@@ -1,3 +1,8 @@
 [env]
 WINDIVERT_PATH = { value = "crates/perde-client/resources/windivert", relative = true }
 
+# Statically link the MSVC C runtime into the client so the installer never
+# depends on VCRUNTIME140.dll or another machine's redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
