@@ -634,11 +634,13 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "perde-client"
 version = "0.1.6"
 dependencies = [
+ "axum",
  "base64 0.23.1",
  "ed25519-dalek",
  "futures-util",
  "hmac",
  "perde-core",
+ "perde-relay",
  "rand 0.10.5",
  "rustls",
  "serde_json",

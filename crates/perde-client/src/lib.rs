@@ -240,27 +240,25 @@ pub fn dns_test(config_override: Option<&str>) {
                 framed.extend_from_slice(&(tcp_query.len() as u16).to_be_bytes());
                 framed.extend_from_slice(&tcp_query);
                 let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                    stream.send(&framed).await?;
-                    let mut length = [0u8; 2];
-                    let mut got = 0usize;
-                    while got < 2 {
+                    stream.send(&framed).await.map_err(|err| {
+                        eprintln!("perde --dns-test: tcp send: {err}");
+                        err
+                    })?;
+                    let mut response: Vec<u8> = Vec::new();
+                    let mut want: Option<usize> = None;
+                    while want.is_none_or(|w| response.len() < w) {
                         let Some(chunk) = stream.recv().await else {
-                            return Err(crate::tunnel::TunnelError::Closed);
-                        };
-                        let take = (2 - got).min(chunk.len());
-                        length[got..got + take].copy_from_slice(&chunk[..take]);
-                        got += 2;
-                        if take < chunk.len() {
-                            break;
-                        }
-                    }
-                    let want = u16::from_be_bytes(length) as usize + 2;
-                    let mut response = length.to_vec();
-                    while response.len() < want {
-                        let Some(chunk) = stream.recv().await else {
+                            eprintln!(
+                                "perde --dns-test: tcp closed while reading ({} bytes)",
+                                response.len()
+                            );
                             return Err(crate::tunnel::TunnelError::Closed);
                         };
                         response.extend_from_slice(&chunk);
+                        if want.is_none() && response.len() >= 2 {
+                            want =
+                                Some(u16::from_be_bytes([response[0], response[1]]) as usize + 2);
+                        }
                     }
                     Ok::<Vec<u8>, crate::tunnel::TunnelError>(response)
                 })
