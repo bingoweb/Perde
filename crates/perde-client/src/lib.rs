@@ -6,6 +6,7 @@ pub mod autostart;
 pub mod bridge;
 pub mod capture;
 pub mod config;
+pub mod elevation;
 pub mod killswitch;
 pub mod model;
 pub mod text;
@@ -13,9 +14,7 @@ pub mod tunnel;
 pub mod update;
 pub mod wire;
 
-#[cfg(windows)]
 pub mod tray;
-#[cfg(windows)]
 pub mod ui;
 
 /// Client-area width of the main window in logical pixels (docs/DESIGN.md).

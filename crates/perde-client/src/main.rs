@@ -28,7 +28,17 @@ fn main() {
     }
 
     #[cfg(windows)]
-    perde_client::run();
+    {
+        use perde_client::elevation;
+        let elevated_flag = args.iter().any(|arg| arg == elevation::ELEVATED_FLAG);
+        if elevation::should_elevate(elevation::is_admin(), elevated_flag) {
+            let forwarded: Vec<String> = args.iter().skip(1).cloned().collect();
+            if elevation::relaunch_elevated(&forwarded) {
+                return;
+            }
+        }
+        perde_client::run();
+    }
 
     #[cfg(not(windows))]
     eprintln!("Perde is a Windows 11 application.");

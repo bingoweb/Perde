@@ -41,7 +41,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] 1.9 — Otomatik güncelleme ve sürüm hattı
 - [x] 2.1 — Config: kill switch and auto-start settings
 - [x] 2.2 — Settings checkboxes and status detail line
-- [ ] 2.3 — Administrator elevation on manual start
+- [x] 2.3 — Administrator elevation on manual start
 - [ ] 2.4 — Version 0.1.2 release note and docs
 
 ## User queue
@@ -58,6 +58,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-30 — Claude, 2.3: `elevation.rs` (IsUserAnAdmin, ShellExecuteW runas, `--elevated` marker, pure `should_elevate`/`elevated_args`/`elevated_params`, 3 tests); `main()` elevates only the GUI start (CLI modes --tani/--duman/--surum never elevate); `--elevated` start verified running without a relaunch loop. CI fixes: `tray` and `ui` modules are declared unconditionally and their Windows-only code sits in `#[cfg(windows)] mod platform` so the Linux clippy scan reaches `ui.rs` (modern-tara previously reported it unscanned); Cargo.lock synced with version 0.1.3 (release --locked builds failed on 5d73253). Gate Hepsi geçti. (110 tests).
 - 2026-12-30 — Claude, 2.2: settings screen grew to 350 px with two checkbox rows (`Bağlantı düşünce interneti kes`, `Windows açılışında başlat`), toggled by click and saved with the form; main screen shows a muted 12 px detail line (`<host> · <TLS> · <n> çerçeve` while connected, last error line while failed); `AppEvent::Failed(String)` keeps the last error; `url_host` helper; settings window resizes via `SetWindowPos`. 5 new tests (text 2, app 3). Screenshots `var/shots/p2-main.png` (green dot #34D399, connected, button #3B82F6) and `var/shots/p2-settings.png` (396x389, checked boxes #3B82F6 at 36..44/185..193 and 217..225, Kaydet #3B82F6, Vazgeç #241E1B border). Also fixed a crash found while testing: `start_traffic` runs on the UI thread and needed `runtime.enter()` before `TcpListener::from_std`. Gate Hepsi geçti. (107 tests).
 - 2026-12-30 — Claude, 2.1: `Config` gained `kill_switch` and `auto_start` (Default true/true; old files without the keys load with both on; save writes both); `App::new`/`update_config` apply `kill_switch` to the KillSwitch; `start()` installs the logon task only when `auto_start` and config are complete, otherwise removes it; settings save keeps both switches. 4 new config tests. Gate Hepsi geçti. (103 tests). CI follows.
 - 2026-12-30 — Claude, Gate 1 field checks done by the agent on the MSI machine (elevated SYSTEM run via Talvora):
