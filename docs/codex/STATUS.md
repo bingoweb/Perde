@@ -34,7 +34,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] 1.2 — VPS relay (perde-relay)
 - [x] 1.3 — İstemci tünel çekirdeği
 - [~] 1.4 — Windows web ve DNS yakalama
-- [~] 1.5 — visual check pending (Claude) — Tepsi, pencere ve ayarlar
+- [~] 1.5 — visual check pending (Claude) · CI pending: 1.5, GitHub Actions blocked (P-1) — Tepsi, pencere ve ayarlar
 - [ ] 1.6 — Açılışta otomatik başlatma ve kill switch
 - [ ] 1.7 — DPI sertleştirme
 - [ ] 1.8 — VPS kurulumu ve alan adı
@@ -50,9 +50,11 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Findings for Claude
 
-(none)
+- 2026-12-30 — GitHub Actions: private repo bingoweb/Perde runs fail at start (billing/spending limit, run 52676514929, check-run 163020018209); P-1 open.
 
 ## Log
+
+- 2026-12-30 — Claude, 1.5: GitHub CI red before any step: run 52676514929 annotation 'The job was not started because recent account payments have failed or your spending limit needs to be increased.' Recorded as P-1; card left [~] CI pending.
 
 - 2026-12-30 — Claude, 1.5: real Win32 UI in `perde-client`: `config.rs` (load/save `%APPDATA%\Perde\config.json`, corrupt -> `config.json.bak`, redacted Debug, form validation), `model.rs` (`ConnectionState` + `Event` transitions, DESIGN dot colours, status/button/tooltip text), `app.rs` (tokio runtime, connect/disconnect/poll, tunnel lifecycle), `ui.rs` (main screen: title 22 px, status dot 8 px + text, primary button 40 px rounded #3B82F6, "Ayarlar" link; settings: two EDIT fields with masked token, error line, Kaydet/Vazgeç; close hides to tray), `tray.rs` (16/32 px curtain icons via CreateDIBSection + CreateIconIndirect, NOTIFYICONDATAW add/modify/delete, tooltip by state, menu Pencereyi aç / Çıkış). F0 `win.rs` folded into ui/tray (removed); `build.rs` profile dir fixed (nth 4) so WinDivert.dll sits beside the exe; client deps + serde_json, windows-sys feature Win32_UI_Input_KeyboardAndMouse. Tests: 38 client tests (12 new config/model/app). Screenshot `var/shots/main.png`: background #121417, button #3B82F6, dot #8B949E, dark title bar; window 396x269 (380x230 client). Gate: Hepsi geçti. (80 tests, modern-tara 0 findings). Context7 `/microsoft/windows-rs` recorded. Design gaps filled: "Ayarlar" drawn as muted text link top-right; settings heading reuses "Ayarlar"; token field is ES_PASSWORD; EDIT controls keep native border; 12 px gap between Kaydet/Vazgeç; tray menu keeps only listed strings. Self-review — usability: connect/settings/cancel/save paths wired, state polled by 100 ms timer; Turkish: 18 strings in text.rs with tests; correctness: state machine and config tests; security: token masked and redacted in Debug, validation before save.
 - 2026-12-30 — Claude, 1.4: capture + bridge in `perde-client` (WinDivert 0.6.0 with vendored official 2.2.2 x64 `WinDivert.dll`/`WinDivert.lib`/`WinDivert64.sys`/LICENSE under `resources/windivert`, `.cargo/config.toml` sets `WINDIVERT_PATH`, `build.rs` copies the DLL/SYS beside the exe). `capture.rs`: filters for TCP 80/443/53 and UDP 53, pure IPv4 rewrite/return/checksum helpers, thread-safe handle wrapper, outbound/return/injector threads. `bridge.rs`: `PortMap`, `build_udp_reply`, `parse_dns_packet`, TCP piping over the tunnel, DNS loop; `DEFAULT_BRIDGE_PORT` 18080. 12 new tests (24 client tests). Context7: not indexed, docs.rs pages in `vendorSources`. Gate: Hepsi geçti. (54 tests; modern-tara 2 modern low warnings). Self-review — usability: no UI; Turkish: no user-visible text; correctness: pure packet helpers tested, capture compiles on Windows; security: only 80/443/53 rewritten, loopback targets ignored. Live smoke (admin + local relay) is `[~] … (user)`: not run on the working machine to avoid hijacking its browsing.

@@ -20,6 +20,19 @@
 
 ## Open
 
+### P-1 — 1.5 — GitHub Actions blocked by account billing
+- Date: 2026-12-30, HEAD 2af7c7520279f018df68bc3bd3ee5efed77de325
+- Card text: "CI green" (Acceptance of 1.5) and AGENTS.md CONTINUE PROTOCOL 10b (CI is part of done).
+- Problem: every workflow run of this push fails before any step starts. Check-run annotation of run 52676514929 (job 163020018209, steps []): "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings". Same for modern-tara run 52676514916. Local full gate passed: Hepsi geçti. (80 tests, modern-tara 0 findings). The billing page is not readable with the current gh token (gh api users/bingoweb/settings/billing/actions -> 404, needs the "user" scope).
+- Options:
+  1. User raises/clears the GitHub spending limit or payment method in GitHub Billing & plans; the run can be re-run (gh run rerun 52676514929).
+  2. Move the private repository to an account/plan with Actions minutes or make it public (would expose the source; not recommended).
+  3. Accept local-gate-only for now and turn CI off in STATUS Fixed facts until billing is fixed.
+- Partial work: reverted (no)
+- Decision (Claude): _pending_
+
+## Decided
+
 (none)
 
 ## Decided
