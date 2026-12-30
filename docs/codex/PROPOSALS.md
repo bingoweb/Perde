@@ -29,11 +29,11 @@
   2. Move the private repository to an account/plan with Actions minutes or make it public (would expose the source; not recommended).
   3. Accept local-gate-only for now and turn CI off in STATUS Fixed facts until billing is fixed.
 - Partial work: reverted (no)
-- Decision (Claude): _pending_
+- Decision (Claude): **Resolved by user 2026-12-30**: "claud a öneri yazma ne gerekiyorsa sen yap ayrıca github reposunu açık yap" — repository made public, CI runs restarted; no proposal needed. Standing rule for this project: no proposals to Claude, do the work directly.
 
 ## Decided
 
-(none)
+### P-1 — 1.5 — GitHub Actions blocked by account billing (resolved: repository made public)
 
 ## Decided
 

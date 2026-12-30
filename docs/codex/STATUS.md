@@ -9,7 +9,7 @@
 | | |
 |---|---|
 | Local folder | `C:\Users\tayla\Repos\Perde` |
-| Remotes | `origin` = local Gitea `ssh://git@127.0.0.1:2222/taylan/Perde.git` (primary tracker) · `github` = `https://github.com/bingoweb/Perde.git` (**private** — never commit secrets, machine-specific credentials or personal data) |
+| Remotes | `origin` = local Gitea `ssh://git@127.0.0.1:2222/taylan/Perde.git` (primary tracker) · `github` = `https://github.com/bingoweb/Perde.git` (**public**, user decision 2026-12-30 — never commit secrets, machine-specific credentials or personal data) |
 | Branch | `main` only. Do not create branches. |
 | Commit identity | `Taylan Soylu <6751394+bingoweb@users.noreply.github.com>` (do not change) |
 | Push | **Authorized** (user decision 2026-12-29): after each card `git push origin main` and `git push github main`; never force. |
@@ -54,6 +54,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-30 — Claude: user decision — no proposals to Claude, do the work directly; bingoweb/Perde made public (resolves P-1 billing block).
 - 2026-12-30 — Claude, 1.6: `autostart.rs` (schtasks /Create /TN Perde /TR "<exe>" /SC ONLOGON /RL HIGHEST /F, /Query, /Delete; exact arg vectors tested) and `killswitch.rs` (`Perde Kill Switch` out block profile=any + `Perde Kill Switch Loopback` allow remoteip=127.0.0.0/8,::1; `KillSwitch` state machine blocks when Disconnected/Connecting/Error and lifts when Connected; rollback on failed add; `remove_all` on exit). Real `schtasks`/`netsh` calls run only after the desktop entry point enables execution, so tests never touch the machine. `app.rs`: `start()` installs the logon task when config is complete and connects, `wants_connected` + 5 s retry (`retry_due`) after failure, kill switch synced on every state change, `shutdown()` closes the tunnel and removes the firewall rules (logon task stays for next logon). Vendor docs checked: schtasks syntax https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks-create and local `netsh advfirewall firewall add rule /?` help (name/dir/action/profile/enable/remoteip). Tests: 51 client (13 new), 81 total. Gate: Hepsi geçti. (modern-tara 0 findings). Smoke (stop relay -> browser fails, restart -> VPS IP) not run here: relay not deployed yet (card 1.8) and applying kill switch would cut this machine's network; `[~] … (user)`. Self-review — usability: auto-start + auto-connect on login, 5 s retry, disconnect blocks; Turkish: no new user-visible strings; correctness: command vectors, state machine, retry timing tested; security: kill switch defaults on, failed rule add rolls back loopback rule, rules removed on exit.
 - 2026-12-30 — Claude, 1.5: GitHub CI red before any step: run 52676514929 annotation 'The job was not started because recent account payments have failed or your spending limit needs to be increased.' Recorded as P-1; card left [~] CI pending.
 

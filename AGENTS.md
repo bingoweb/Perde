@@ -195,7 +195,7 @@ When the user says **"Perde'ye devam et"**, "devam et", "sıradaki adım" or sim
 |---|---|
 | Local folder | `C:\Users\tayla\Repos\Perde` |
 | `origin` | Gitea `ssh://git@127.0.0.1:2222/taylan/Perde.git` (repo-local `core.sshCommand`) |
-| `github` | `https://github.com/bingoweb/Perde.git` (private) |
+| `github` | `https://github.com/bingoweb/Perde.git` (public; user decision 2026-12-30) |
 | Branch | `main` only, no new branches |
 | Commit identity | Repo-local `Taylan Soylu <6751394+bingoweb@users.noreply.github.com>`; never change it |
 

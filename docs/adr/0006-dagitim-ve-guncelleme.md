@@ -6,17 +6,17 @@
 
 ## Bağlam
 
-Kullanıcı yeni sürümlerin otomatik gelmesini ve GitHub deposunun özel kalmasını seçti. Ürün tek Windows bilgisayarda çalışır; VPS'te ayrıca `perde-relay` servisi vardır.
+Kullanıcı 2026-12-29'da yeni sürümlerin otomatik gelmesini ve deponun özel kalmasını seçti; 2026-12-30'da depoyu herkese açık yaptı (Actions dakikaları ücretsiz olsun diye). Ürün tek Windows bilgisayarda çalışır; VPS'te ayrıca `perde-relay` servisi vardır.
 
 ## Karar
 
-Sürümler GitHub Releases'e imzalı olarak yayımlanır (özel depoda `gh release` / GitHub Actions). Her kapıyı geçen ürün push'u sürüm hattını tetikler. İstemci açılışta ve günde bir kez yeni sürümü denetler; imzayı doğrular, indirir ve kendini günceller. VPS relay'i aynı sürüm etiketiyle güncellenir; geri alma önceki sürümün kurulmasıdır.
+Sürümler GitHub Releases'e imzalı olarak yayımlanır (herkese açık depoda `gh release` / GitHub Actions). Her kapıyı geçen ürün push'u sürüm hattını tetikler. İstemci açılışta ve günde bir kez yeni sürümü denetler; imzayı doğrular, indirir ve kendini günceller. VPS relay'i aynı sürüm etiketiyle güncellenir; geri alma önceki sürümün kurulmasıdır.
 
 ## Seçenekler
 
 | Seçenek | Artıları | Eksileri |
 |---|---|---|
-| GitHub Releases + otomatik güncelleme (seçilen) | Kullanıcı isteği; depo özel, imza ile bütünlük | Sürüm hattı kurulumu iş ister |
+| GitHub Releases + otomatik güncelleme (seçilen) | Kullanıcı isteği; depo herkese açık (2026-12-30), imza ile bütünlük | Sürüm hattı kurulumu iş ister |
 | Elle kurulum | Basit | Kullanıcı otomatiği seçti |
 | Kendi güncelleme sunucusu | Tam kontrol | Gereksiz altyapı ve bakım |
 
