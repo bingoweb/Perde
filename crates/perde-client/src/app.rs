@@ -2,6 +2,8 @@
 //! and the kill switch.
 
 use crate::autostart;
+use crate::bridge::{self, DnsRequest, PortMap};
+use crate::capture::Capture;
 use crate::config::Config;
 use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
@@ -45,6 +47,14 @@ pub struct App {
     kill_switch: KillSwitch,
     wants_connected: bool,
     last_attempt: Option<Instant>,
+    traffic: Option<Traffic>,
+}
+
+/// Running capture + bridge for the lifetime of one connected tunnel.
+struct Traffic {
+    capture: Capture,
+    dns_tx: tokio::sync::mpsc::UnboundedSender<DnsRequest>,
+    bridge: tokio::task::JoinHandle<()>,
 }
 
 impl App {
@@ -65,6 +75,7 @@ impl App {
             kill_switch: KillSwitch::new(),
             wants_connected: false,
             last_attempt: None,
+            traffic: None,
         }
     }
 
@@ -152,6 +163,7 @@ impl App {
     /// Close the tunnel and return to the disconnected state.
     pub fn disconnect(&mut self) {
         self.wants_connected = false;
+        self.stop_traffic();
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }
@@ -176,6 +188,7 @@ impl App {
             match event {
                 AppEvent::Connected(tunnel) => {
                     if self.model.state() == ConnectionState::Connecting {
+                        self.start_traffic(Arc::clone(&tunnel));
                         self.tunnel = Some(tunnel);
                         self.model.apply(Event::Connected);
                         self.sync_kill_switch();
@@ -186,6 +199,7 @@ impl App {
                 }
                 AppEvent::Failed => {
                     if self.model.state() == ConnectionState::Connecting {
+                        self.stop_traffic();
                         self.model.apply(Event::Failed);
                         self.sync_kill_switch();
                         changed = true;
@@ -206,9 +220,56 @@ impl App {
         changed
     }
 
+    /// Start capturing web + DNS traffic and bridging it into the tunnel.
+    /// A capture failure (for example when not running as administrator) leaves
+    /// the tunnel connected without local capture.
+    fn start_traffic(&mut self, tunnel: Arc<Tunnel>) {
+        self.stop_traffic();
+        let std_listener =
+            match std::net::TcpListener::bind(("127.0.0.1", bridge::DEFAULT_BRIDGE_PORT)) {
+                Ok(listener) => listener,
+                Err(_) => return,
+            };
+        if std_listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+            return;
+        };
+        let ports = Arc::new(PortMap::new());
+        let (dns_tx, dns_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel();
+        let Ok(capture) = Capture::start(
+            bridge::DEFAULT_BRIDGE_PORT,
+            Arc::clone(&ports),
+            dns_tx.clone(),
+            inject_rx,
+        ) else {
+            return;
+        };
+        let bridge_tunnel = Arc::clone(&tunnel);
+        let bridge = self.runtime.spawn(async move {
+            bridge::run(listener, bridge_tunnel, ports, dns_rx, inject_tx).await;
+        });
+        self.traffic = Some(Traffic {
+            capture,
+            dns_tx,
+            bridge,
+        });
+    }
+
+    fn stop_traffic(&mut self) {
+        if let Some(mut traffic) = self.traffic.take() {
+            traffic.capture.stop();
+            traffic.bridge.abort();
+            drop(traffic.dns_tx);
+        }
+    }
+
     /// Close the tunnel on exit and remove the firewall rules it created.
     pub fn shutdown(&mut self) {
         self.wants_connected = false;
+        self.stop_traffic();
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }

@@ -15,6 +15,14 @@ pub const MAX_CHUNK: usize = 4;
 /// Pause range between tiny segments.
 pub const MIN_GAP: Duration = Duration::from_millis(1);
 pub const MAX_GAP: Duration = Duration::from_millis(3);
+/// Number of leading ClientHello bytes that are fragmented; the rest follows whole.
+/// The SNI sits within the first ~200 bytes, so fragmenting only the prefix keeps
+/// the handshake fast (~30 ms) while still breaking the SNI across TCP segments.
+pub const FRAGMENT_PREFIX: usize = 128;
+/// Default tiny segment size for the fragmented prefix.
+pub const DEFAULT_CHUNK: usize = 4;
+/// Default pause between tiny segments.
+pub const DEFAULT_GAP: Duration = Duration::from_millis(1);
 
 /// Wrapper that fragments only the first write of the inner stream.
 pub struct FragmentStream<S> {
@@ -24,6 +32,7 @@ pub struct FragmentStream<S> {
     offset: usize,
     chunk: usize,
     gap: Duration,
+    prefix: usize,
     delay: Option<Pin<Box<Sleep>>>,
 }
 
@@ -34,8 +43,9 @@ impl<S> FragmentStream<S> {
             first_write: true,
             pending: Vec::new(),
             offset: 0,
-            chunk: 2,
-            gap: Duration::from_millis(2),
+            chunk: DEFAULT_CHUNK,
+            gap: DEFAULT_GAP,
+            prefix: FRAGMENT_PREFIX,
             delay: None,
         }
     }
@@ -45,6 +55,7 @@ impl<S> FragmentStream<S> {
         let mut stream = Self::new(inner);
         stream.chunk = chunk.clamp(MIN_CHUNK, MAX_CHUNK);
         stream.gap = gap.clamp(MIN_GAP, MAX_GAP);
+        stream.prefix = usize::MAX;
         stream
     }
 
@@ -87,7 +98,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
             self.pending.clear();
             return Poll::Ready(Ok(buf.len()));
         }
-        let end = (self.offset + self.chunk).min(self.pending.len());
+        let end = if self.offset >= self.prefix {
+            self.pending.len()
+        } else {
+            (self.offset + self.chunk).min(self.pending.len())
+        };
         let slice = self.pending[self.offset..end].to_vec();
         match Pin::new(&mut self.inner).poll_write(cx, &slice) {
             Poll::Pending => Poll::Pending,
@@ -112,6 +127,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if self.first_write && !self.pending.is_empty() {
+            // A flush while the first write is still being fragmented waits on the
+            // same pause timer, registering its waker so the task wakes up.
+            if let Some(delay) = self.delay.as_mut() {
+                if delay.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.delay = None;
+            }
+            self.delay = Some(Box::pin(tokio::time::sleep(self.gap)));
+            if let Some(delay) = self.delay.as_mut() {
+                let _ = delay.as_mut().poll(cx);
+            }
             return Poll::Pending;
         }
         Pin::new(&mut self.inner).poll_flush(cx)
@@ -221,6 +248,32 @@ mod tests {
         let chunks = recorder.chunks.lock().unwrap().clone();
         assert_eq!(chunks.len(), before + 1);
         assert_eq!(chunks.last().unwrap(), &big);
+    }
+
+    #[tokio::test]
+    async fn default_mode_fragments_only_the_prefix_then_sends_the_rest_whole() {
+        use tokio::io::AsyncWriteExt;
+        let recorder = Recorder::default();
+        let sink = RecordingSink {
+            recorder: recorder.clone(),
+            max_per_call: usize::MAX,
+        };
+        let mut stream = FragmentStream::new(sink);
+        let payload: Vec<u8> = (0..=255u8).collect();
+        let started = Instant::now();
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+        let elapsed = started.elapsed();
+        let chunks = recorder.chunks.lock().unwrap().clone();
+        let prefix_chunks = chunks.iter().filter(|c| c.len() <= MAX_CHUNK).count();
+        assert!(prefix_chunks >= FRAGMENT_PREFIX / MAX_CHUNK);
+        assert!(chunks.len() < 40, "too many chunks: {}", chunks.len());
+        let rejoined: Vec<u8> = chunks.iter().flatten().copied().collect();
+        assert_eq!(rejoined, payload);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "too slow: {elapsed:?}"
+        );
     }
 
     #[tokio::test]

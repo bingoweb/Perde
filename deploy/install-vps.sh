@@ -4,6 +4,7 @@
 set -euo pipefail
 BIN="${1:-/root/perde-relay}"
 test -f "$BIN"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 id -u perde >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /var/lib/perde --shell /usr/sbin/nologin perde
 install -d -o perde -g perde -m 0750 /etc/perde
@@ -26,7 +27,7 @@ EOF
   chmod 0600 /etc/perde/perde.env
 fi
 
-install -o root -g root -m 0644 /root/deploy/perde-relay.service /etc/systemd/system/perde-relay.service
+install -o root -g root -m 0644 "$SCRIPT_DIR/perde-relay.service" /etc/systemd/system/perde-relay.service
 systemctl daemon-reload
 systemctl enable --now perde-relay.service
 systemctl restart perde-relay.service
