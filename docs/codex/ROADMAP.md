@@ -243,4 +243,83 @@ Card skeleton (copy for every new card; the id is `<letters><digits>` such as `A
 
 Onay kullanıcıya aittir; ajan bu kapıyı kapatamaz.
 
-The next phase does not start without the user's approval.
+Gate 1 was verified on 2026-12-30 by the agent (user decision: the agent does the work directly): VPS IP 179.198.221.105 visible through the tunnel, DNS resolved through it, kill switch blocks and lifts, TLS 1.3 only.
+
+## Phase 2 — Günlük kullanım
+
+### 2.1 — Config: kill switch and auto-start settings
+
+**Why:** Gate 1 showed the kill switch works, but the user may want to turn it off or stop Perde starting with Windows (ADR-0004; settings screen of card 1.5 names only server address and token).
+
+**Files:** `crates/perde-client/src/config.rs`, `crates/perde-client/src/app.rs`, `docs/codex/STATUS.md`. **Tests that read these files:** unit tests in `config.rs` and `app.rs`.
+
+**Do:**
+1. Red first: tests for new fields `kill_switch: bool` and `auto_start: bool` (both default `true`); an old `config.json` without the fields loads as `true`/`true`; round-trip keeps false values; `App::new` with `kill_switch=false` leaves the kill switch disabled; `App::start` with `auto_start=false` does not install the logon task and with a false value removes an installed task.
+2. `Config` gains `kill_switch: bool` and `auto_start: bool`; `load_from` reads them with defaults when absent; `save_to` writes them; `Default` gives `true`/`true`.
+3. `App`: on construction and `update_config` apply `config.kill_switch` to `KillSwitch`; `start()` installs the task only when `config.auto_start` is true and `config_complete()`, otherwise removes it (`autostart::remove`) when execution is enabled.
+
+**Don't:** do not change the existing validation of server_url/token; do not touch the tunnel, capture or relay.
+
+**Context7:** gerekmiyor (own config format).
+
+**Acceptance:** `cargo test -p perde-client` green; full gate last line `Hepsi geçti.`; CI green.
+
+### 2.2 — Settings checkboxes and status detail line
+
+**Why:** the two settings of 2.1 and the tunnel details (`--tani` fields) are not visible in the window yet.
+
+**Files:** `crates/perde-client/src/text.rs`, `crates/perde-client/src/ui.rs`, `crates/perde-client/src/app.rs`, `docs/codex/STATUS.md`. **Tests that read these files:** `text.rs` and `app.rs` unit tests.
+
+**Do:**
+1. `text.rs` gains strings: `LABEL_KILL_SWITCH = "Bağlantı düşünce interneti kes"`, `LABEL_AUTO_START = "Windows açılışında başlat"` (tests updated).
+2. Settings screen: two checkbox rows below the token field (square 16 px with 8 px check mark when on, label 14 px right of it), toggled by click; `Kaydet` stores them together with URL and token; `Vazgeç` discards.
+3. Main screen: second line under the status row, 12 px muted, never wraps, ellipsis at the right edge: while Connected `<host> · <TLS version> · <frames sent> çerçeve`, while Error the last error one-liner, while Disconnected/Connecting empty.
+4. `App` exposes `detail_line(&self) -> String` and stores the last error text from the failed connection attempt (English technical line, not a UI string); tests for the three states.
+
+**Don't:** no new colours or fonts beyond `docs/DESIGN.md`; do not change the tunnel or relay.
+
+**Context7:** gerekmiyor (Win32 GDI already used).
+
+**Acceptance:** `cargo test -p perde-client` green; screenshot of main (connected and error) and settings screens in the Log; full gate last line `Hepsi geçti.`; CI green; `[~] visual check pending (Claude)`.
+
+### 2.3 — Administrator elevation on manual start
+
+**Why:** WinDivert and firewall rules need Administrator; a manual double-click ran without elevation and capture silently failed (found in Gate 1).
+
+**Files:** `crates/perde-client/src/main.rs`, `crates/perde-client/src/lib.rs`, `crates/perde-client/src/elevation.rs`, `crates/perde-client/Cargo.toml`, `docs/codex/STATUS.md`. **Tests that read these files:** `elevation.rs` unit tests.
+
+**Do:**
+1. `elevation.rs`: Windows-only `is_admin()` via `IsUserAnAdmin`, `relaunch_elevated()` via `ShellExecuteW` with verb `runas` and the exe path; non-Windows stubs. Tests cover the verb/path arguments and the pure decision `should_elevate(is_admin, elevated_flag) -> bool` (true only when not admin and not already relaunched; `--elevated` marker prevents a loop).
+2. `main()`: for the GUI start only (`--tani`, `--duman`, `--surum` never elevate), if `should_elevate` then `relaunch_elevated` with the `--elevated` argument and exit; the launched process continues normally.
+3. Window title bar shows no extra text; add the windows-sys feature needed for `IsUserAnAdmin` and `ShellExecuteW` (`Win32_UI_Shell` already on).
+
+**Don't:** never auto-elevate CLI diagnostic modes; never loop when the user cancels UAC.
+
+**Context7:** gerekmiyor (Win32 shell APIs, verified against windows-sys 0.101 bindings in the local registry).
+
+**Acceptance:** `cargo test -p perde-client` green; a manual start from a normal shell triggers the UAC prompt once (screenshot/log line in the Log); full gate last line `Hepsi geçti.`; CI green.
+
+### 2.4 — Version 0.1.2 release note and docs
+
+**Why:** every product change is released with its own note (AGENTS.md §8) and the Phase 2 changes deserve a note.
+
+**Files:** `docs/surum-notlari/0.1.2.md`, `docs/PRODUCT.md`, `docs/codex/STATUS.md`.
+
+**Do:**
+1. Write `docs/surum-notlari/0.1.2.md` in Turkish, at least 300 characters, with `- **Ne değişti.**` lines describing: kill switch and auto-start switches in settings, the status detail line, elevation on manual start, and the Gate 1 fixes (capture now actually carries traffic; kill switch keeps the tunnel reachable).
+2. Update `docs/PRODUCT.md` "Olmazsa olmazlar" item 5 to mention the two switches.
+
+**Don't:** no infrastructure details; never mention network paths or bypass techniques.
+
+**Context7:** gerekmiyor (documentation only).
+
+**Acceptance:** CI green on the push that publishes v0.1.2 (or the next patch) with the note shown on the release page; full gate last line `Hepsi geçti.`.
+
+## Gate 2 — Günlük kullanım
+
+- Pencere "Bağlı" iken ikinci satırda sunucu adı, TLS sürümü ve çerçeve sayısı görünür.
+- Ayarlar ekranında iki onay kutusu çalışır: açılıp kaydedilince davranışa yansır (kill switch kapanınca kural eklenmez; otomatik başlatma kapanınca görev silinir).
+- Elle başlatmada bir kez yönetici izni sorulur ve uygulama yönetici olarak açılır.
+- Sürüm notu yayımlanmış sürümde görünür.
+
+Onay kullanıcıya aittir.

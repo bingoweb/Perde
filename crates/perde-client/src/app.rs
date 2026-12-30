@@ -69,6 +69,8 @@ impl App {
             .enable_all()
             .build()
             .expect("tokio runtime");
+        let mut kill_switch = KillSwitch::new();
+        kill_switch.set_enabled(config.kill_switch);
         Self {
             config,
             model: Model::new(),
@@ -76,7 +78,7 @@ impl App {
             runtime,
             tx,
             rx,
-            kill_switch: KillSwitch::new(),
+            kill_switch,
             wants_connected: false,
             last_attempt: None,
             traffic: None,
@@ -90,7 +92,9 @@ impl App {
 
     /// Replace the stored configuration (after the settings form was saved).
     pub fn update_config(&mut self, config: Config) {
+        self.kill_switch.set_enabled(config.kill_switch);
         self.config = config;
+        self.sync_kill_switch();
     }
 
     #[must_use]
@@ -115,10 +119,14 @@ impl App {
     /// Startup hook: install the logon task when the config is complete, connect,
     /// and block outbound traffic until the tunnel is up.
     pub fn start(&mut self) {
-        if self.config_complete() {
+        if self.config.auto_start && self.config_complete() {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = autostart::install(&exe);
             }
+        } else {
+            let _ = autostart::remove();
+        }
+        if self.config_complete() {
             self.connect();
         } else {
             self.sync_kill_switch();
@@ -308,6 +316,7 @@ mod tests {
         Config {
             server_url: "wss://perde.example/tunnel".to_owned(),
             token: "tok".to_owned(),
+            ..Config::default()
         }
     }
 
@@ -331,6 +340,7 @@ mod tests {
     fn update_config_keeps_values() {
         let mut app = App::new(Config::default());
         let config = complete_config();
+        let _ = config;
         app.update_config(config.clone());
         assert_eq!(app.config(), &config);
     }

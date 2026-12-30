@@ -39,6 +39,10 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] 1.7 — DPI sertleştirme
 - [x] 1.8 — VPS kurulumu ve alan adı
 - [x] 1.9 — Otomatik güncelleme ve sürüm hattı
+- [x] 2.1 — Config: kill switch and auto-start settings
+- [ ] 2.2 — Settings checkboxes and status detail line
+- [ ] 2.3 — Administrator elevation on manual start
+- [ ] 2.4 — Version 0.1.2 release note and docs
 
 ## User queue
 
@@ -54,6 +58,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-30 — Claude, 2.1: `Config` gained `kill_switch` and `auto_start` (Default true/true; old files without the keys load with both on; save writes both); `App::new`/`update_config` apply `kill_switch` to the KillSwitch; `start()` installs the logon task only when `auto_start` and config are complete, otherwise removes it; settings save keeps both switches. 4 new config tests. Gate Hepsi geçti. (103 tests). CI follows.
 - 2026-12-30 — Claude, Gate 1 field checks done by the agent on the MSI machine (elevated SYSTEM run via Talvora):
   - Fixes found by the live run: capture filter excludes the tunnel's own TCP connection with `tcp.SrcPort != <tunnel local port>` (WinDivert rejects `not (...)`; it accepts `!=`); rewritten TCP packets go to the machine's local IP:18080 (not 127.0.0.1, which Windows drops with a LAN source) and are injected as inbound (`set_outbound(false)`); the return filter matches `(inbound or loopback)` because WinDivert treats local bridge replies as loopback/outbound; `SharedHandle::shutdown_and_close(&self)` stops worker threads instead of hanging in `Arc::get_mut`; capture passes `tunnel.local_port()`; kill switch allow rules add `Perde Kill Switch Program` (perde-client.exe) so the tunnel can connect while everything else is blocked.
   - Evidence: `perde-client.exe --duman 8` (elevated) -> `ipify -> 179.198.221.105` (VPS IP) with frames_sent=39 frames_received=52 payload_bytes=87631 padding_ratio=0.006, DNS name resolved through the tunnel; direct curl without Perde -> 31.223.101.166 (home ISP IP). Kill switch rules test: with the three rules added, `curl https://api.ipify.org` failed (exit 28, code 000); after removing the rules curl succeeded. Firewall rules and `C:\ProgramData\Perde` removed after the test.

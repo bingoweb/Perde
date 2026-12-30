@@ -445,7 +445,11 @@ fn save_settings(ui: &mut Ui) {
             invalidate(ui.hwnd);
         }
         Ok(()) => {
-            let config = Config { server_url, token };
+            let config = Config {
+                server_url,
+                token,
+                ..ui.app.config().clone()
+            };
             let _ = save_to(&ui.config_path, &config);
             ui.app.update_config(config);
             close_settings(ui);

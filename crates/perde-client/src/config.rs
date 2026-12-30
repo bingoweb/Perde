@@ -4,11 +4,26 @@ use crate::text;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// Stored configuration: tunnel endpoint and token.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// Stored configuration: tunnel endpoint, token and the two behaviour switches.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub server_url: String,
     pub token: String,
+    /// Block outbound traffic while the tunnel is not connected (default on).
+    pub kill_switch: bool,
+    /// Start Perde with Windows at logon (default on).
+    pub auto_start: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server_url: String::new(),
+            token: String::new(),
+            kill_switch: true,
+            auto_start: true,
+        }
+    }
 }
 
 impl fmt::Debug for Config {
@@ -23,6 +38,8 @@ impl fmt::Debug for Config {
                     "<redacted>"
                 },
             )
+            .field("kill_switch", &self.kill_switch)
+            .field("auto_start", &self.auto_start)
             .finish()
     }
 }
@@ -94,7 +111,21 @@ fn parse(text: &str) -> Option<Config> {
     let object = value.as_object()?;
     let server_url = object.get("server_url")?.as_str()?.to_owned();
     let token = object.get("token")?.as_str()?.to_owned();
-    Some(Config { server_url, token })
+    // Files written before the switches existed load with both switches on.
+    let kill_switch = object
+        .get("kill_switch")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let auto_start = object
+        .get("auto_start")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    Some(Config {
+        server_url,
+        token,
+        kill_switch,
+        auto_start,
+    })
 }
 
 /// Save the configuration, creating the folder when needed.
@@ -105,6 +136,8 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), String> {
     let body = serde_json::json!({
         "server_url": config.server_url,
         "token": config.token,
+        "kill_switch": config.kill_switch,
+        "auto_start": config.auto_start,
     });
     let pretty = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
     std::fs::write(path, pretty).map_err(|err| err.to_string())
@@ -136,10 +169,36 @@ mod tests {
         let config = Config {
             server_url: "wss://perde.example/tunnel".to_owned(),
             token: "gizli-anahtar".to_owned(),
+            kill_switch: false,
+            auto_start: true,
         };
         save_to(&path, &config).expect("save");
         assert_eq!(load_from(&path), config);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_file_without_switches_loads_with_both_on() {
+        let dir = temp_dir("older");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"server_url":"wss://perde.example/tunnel","token":"tok"}"#,
+        )
+        .unwrap();
+        let config = load_from(&path);
+        assert!(config.kill_switch);
+        assert!(config.auto_start);
+        assert_eq!(config.server_url, "wss://perde.example/tunnel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn defaults_turn_both_switches_on() {
+        let config = Config::default();
+        assert!(config.kill_switch);
+        assert!(config.auto_start);
     }
 
     #[test]
@@ -160,6 +219,7 @@ mod tests {
         let config = Config {
             server_url: "wss://x/tunnel".to_owned(),
             token: "cok-gizli".to_owned(),
+            ..Config::default()
         };
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("cok-gizli"));
