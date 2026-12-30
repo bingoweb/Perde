@@ -561,6 +561,9 @@ dependencies = [
 [[package]]
 name = "perde-core"
 version = "0.1.0"
+dependencies = [
+ "rand 0.10.5",
+]
 
 [[package]]
 name = "perde-relay"

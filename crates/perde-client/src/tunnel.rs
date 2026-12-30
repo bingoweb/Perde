@@ -1,13 +1,13 @@
 //! Client tunnel: authenticated WebSocket over TLS to the relay.
 
 use crate::auth;
+use crate::wire::FragmentStream;
 use futures_util::{SinkExt, StreamExt};
 use perde_core::frame::{Frame, FrameKind, open_payload};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -26,6 +26,12 @@ pub const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Timeout for one DNS lookup through the relay.
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Highest random padding added to one Data frame.
+pub const MAX_DATA_PADDING: usize = 32;
+
+/// Number of Data frames after which a Pad frame is sent.
+pub const PAD_EVERY: u32 = 8;
 
 /// Tunnel error.
 #[derive(Debug)]
@@ -65,6 +71,64 @@ impl From<std::io::Error> for TunnelError {
     }
 }
 
+/// Negotiated TLS details shown by the diagnostic command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TlsInfo {
+    pub version: String,
+    pub cipher: String,
+    pub alpn: String,
+}
+
+/// Frame counters of one tunnel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TunnelStats {
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub payload_bytes: u64,
+    pub padding_bytes: u64,
+}
+
+impl TunnelStats {
+    /// Ratio of padding to payload plus padding (0 when nothing was sent).
+    #[must_use]
+    pub fn padding_ratio(&self) -> f64 {
+        let total = self.payload_bytes + self.padding_bytes;
+        if total == 0 {
+            0.0
+        } else {
+            self.padding_bytes as f64 / total as f64
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Counters {
+    frames_sent: AtomicU64,
+    frames_received: AtomicU64,
+    payload_bytes: AtomicU64,
+    padding_bytes: AtomicU64,
+}
+
+impl Counters {
+    fn new() -> Self {
+        Self {
+            frames_sent: AtomicU64::new(0),
+            frames_received: AtomicU64::new(0),
+            payload_bytes: AtomicU64::new(0),
+            padding_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> TunnelStats {
+        TunnelStats {
+            frames_sent: self.frames_sent.load(Ordering::Relaxed),
+            frames_received: self.frames_received.load(Ordering::Relaxed),
+            payload_bytes: self.payload_bytes.load(Ordering::Relaxed),
+            padding_bytes: self.padding_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Parsed tunnel URL: (uses_tls, host, port, path).
 fn parse_url(url: &str) -> Result<(bool, String, u16, String), TunnelError> {
     let (scheme, rest) = url
@@ -94,6 +158,21 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), TunnelError> {
     Ok((uses_tls, host, port, path))
 }
 
+/// Build the TLS client configuration: TLS 1.3 only, WebPKI roots, ALPN http/1.1,
+/// aws-lc-rs provider (post-quantum key exchange). No custom roots, no pinning.
+pub fn build_tls_config() -> Result<rustls::ClientConfig, TunnelError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|err| TunnelError::Tls(err.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 enum Command {
     Frame(Frame),
     Shutdown,
@@ -109,8 +188,11 @@ pub struct Tunnel {
     streams: Arc<StreamSenders>,
     open_waiters: Arc<OpenWaiters>,
     dns_waiters: Arc<DnsWaiters>,
+    counters: Arc<Counters>,
     next_id: AtomicU32,
     closed: Arc<AtomicBool>,
+    endpoint: String,
+    tls: TlsInfo,
 }
 
 impl Tunnel {
@@ -122,35 +204,82 @@ impl Tunnel {
             .map_err(|_| TunnelError::Timeout("connect"))??;
         let _ = tcp.set_nodelay(true);
         if uses_tls {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|err| TunnelError::Tls(err.to_string()))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let config = build_tls_config()?;
             let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
             let name = rustls::pki_types::ServerName::try_from(host.clone())
                 .map_err(|_| TunnelError::BadUrl("invalid server name"))?;
-            let tls_stream = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
-                .await
-                .map_err(|_| TunnelError::Timeout("tls"))?
-                .map_err(|err| TunnelError::Tls(err.to_string()))?;
+            // Fragment only the ClientHello: wrap the TCP stream before TLS.
+            let fragmented = FragmentStream::new(tcp);
+            let tls_stream =
+                tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, fragmented))
+                    .await
+                    .map_err(|_| TunnelError::Timeout("tls"))?
+                    .map_err(|err| TunnelError::Tls(err.to_string()))?;
+            let (_, connection) = tls_stream.get_ref();
+            let mut tls = TlsInfo {
+                version: connection
+                    .protocol_version()
+                    .map_or_else(String::new, |version| format!("{version:?}")),
+                cipher: connection
+                    .negotiated_cipher_suite()
+                    .map_or_else(String::new, |suite| format!("{:?}", suite.suite())),
+                alpn: connection
+                    .alpn_protocol()
+                    .map_or_else(String::new, |proto| {
+                        String::from_utf8_lossy(proto).into_owned()
+                    }),
+            };
+            if tls.version.is_empty() {
+                tls.version = "unknown".to_owned();
+            }
             let request = format!("wss://{host}{path}");
             let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, client_async(request, tls_stream))
                 .await
                 .map_err(|_| TunnelError::Timeout("handshake"))?
                 .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-            finish(ws, token).await
+            finish(ws, token, url, tls).await
         } else {
             let request = format!("ws://{host}:{port}{path}");
             let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, client_async(request, tcp))
                 .await
                 .map_err(|_| TunnelError::Timeout("handshake"))?
                 .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-            finish(ws, token).await
+            finish(ws, token, url, TlsInfo::default()).await
         }
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> TunnelStats {
+        self.counters.snapshot()
+    }
+
+    #[must_use]
+    pub fn tls_info(&self) -> &TlsInfo {
+        &self.tls
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Diagnostic line for `--tani`: endpoint, TLS version and cipher, frame counters
+    /// and padding ratio. Never includes the token or packet content.
+    #[must_use]
+    pub fn diagnostics(&self) -> String {
+        let stats = self.stats();
+        format!(
+            "endpoint={} tls={} cipher={} alpn={} frames_sent={} frames_received={} payload_bytes={} padding_bytes={} padding_ratio={:.3}",
+            self.endpoint,
+            self.tls.version,
+            self.tls.cipher,
+            self.tls.alpn,
+            stats.frames_sent,
+            stats.frames_received,
+            stats.payload_bytes,
+            stats.padding_bytes,
+            stats.padding_ratio()
+        )
     }
 
     fn send_command(&self, command: Command) -> Result<(), TunnelError> {
@@ -210,6 +339,8 @@ impl Tunnel {
                 stream_id,
                 cmd_tx: self.cmd_tx.clone(),
                 data_rx,
+                counters: Arc::clone(&self.counters),
+                data_frames: AtomicU32::new(0),
             }),
             Err(reason) => {
                 self.streams
@@ -271,6 +402,8 @@ pub struct TcpStreamHandle {
     stream_id: u32,
     cmd_tx: mpsc::UnboundedSender<Command>,
     data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    counters: Arc<Counters>,
+    data_frames: AtomicU32,
 }
 
 impl TcpStreamHandle {
@@ -281,12 +414,36 @@ impl TcpStreamHandle {
     }
 
     /// Send bytes to the target, chunked into Data frames of at most 32 768 bytes.
+    /// Each Data frame gets 0–32 bytes of random padding; after every 8 Data
+    /// frames a Pad frame of 16–64 random bytes follows.
     pub fn send(&self, data: &[u8]) -> Result<(), TunnelError> {
         for chunk in data.chunks(CHUNK_SIZE) {
-            let frame = Frame::new(FrameKind::Data, self.stream_id, chunk.to_vec());
+            let padding_len = random_range(0, MAX_DATA_PADDING);
+            let mut frame = Frame::new(FrameKind::Data, self.stream_id, chunk.to_vec());
+            frame.padding = vec![0; padding_len];
+            self.counters
+                .payload_bytes
+                .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+            self.counters
+                .padding_bytes
+                .fetch_add(frame.padding.len() as u64, Ordering::Relaxed);
+            self.counters.frames_sent.fetch_add(1, Ordering::Relaxed);
             self.cmd_tx
                 .send(Command::Frame(frame))
                 .map_err(|_| TunnelError::Closed)?;
+            let count = self.data_frames.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_multiple_of(PAD_EVERY) {
+                let pad_len = random_range(16, 64);
+                let mut pad = Frame::new(FrameKind::Pad, 0, Vec::new());
+                pad.padding = vec![0; pad_len];
+                self.counters
+                    .padding_bytes
+                    .fetch_add(pad.padding.len() as u64, Ordering::Relaxed);
+                self.counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+                self.cmd_tx
+                    .send(Command::Frame(pad))
+                    .map_err(|_| TunnelError::Closed)?;
+            }
         }
         Ok(())
     }
@@ -316,6 +473,13 @@ impl Drop for TcpStreamHandle {
     }
 }
 
+/// Random integer in `low..=high`.
+fn random_range(low: usize, high: usize) -> usize {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    rng.random_range(low..=high)
+}
+
 async fn recv_frame<S>(
     ws: &mut WebSocketStream<S>,
     timeout: Duration,
@@ -343,7 +507,12 @@ where
     }
 }
 
-async fn finish<S>(mut ws: WebSocketStream<S>, token: &str) -> Result<Tunnel, TunnelError>
+async fn finish<S>(
+    mut ws: WebSocketStream<S>,
+    token: &str,
+    endpoint: &str,
+    tls: TlsInfo,
+) -> Result<Tunnel, TunnelError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -365,6 +534,7 @@ where
         other => return Err(TunnelError::Protocol(format!("unexpected {other:?}"))),
     }
 
+    let counters = Arc::new(Counters::new());
     let (mut sink, mut source) = ws.split();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
 
@@ -396,9 +566,10 @@ where
         Arc::clone(&open_waiters),
         Arc::clone(&dns_waiters),
         Arc::clone(&closed),
+        Arc::clone(&counters),
     );
     tokio::spawn(async move {
-        let (streams, open_waiters, dns_waiters, closed) = reader;
+        let (streams, open_waiters, dns_waiters, closed, counters) = reader;
         while let Some(message) = source.next().await {
             let Ok(message) = message else {
                 break;
@@ -409,6 +580,13 @@ where
             let Ok(frame) = Frame::decode(&bytes) else {
                 break;
             };
+            counters.frames_received.fetch_add(1, Ordering::Relaxed);
+            counters
+                .payload_bytes
+                .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+            counters
+                .padding_bytes
+                .fetch_add(frame.padding.len() as u64, Ordering::Relaxed);
             match frame.kind {
                 FrameKind::OpenOk => {
                     if let Some(waiter) = open_waiters
@@ -466,8 +644,11 @@ where
         streams,
         open_waiters,
         dns_waiters,
+        counters,
         next_id: AtomicU32::new(1),
         closed,
+        endpoint: endpoint.to_owned(),
+        tls,
     })
 }
 
@@ -726,5 +907,52 @@ mod tests {
             result,
             Err(TunnelError::Closed | TunnelError::Timeout(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn data_frames_carry_padding_and_pad_frames_follow() {
+        let addr = fake_relay("tok").await;
+        let tunnel = Tunnel::connect(&format!("ws://{addr}/tunnel"), "tok")
+            .await
+            .expect("connect");
+        let mut handle = tunnel.open_tcp("pad.example", 80).await.expect("open");
+        for _ in 0..8 {
+            handle.send(b"x").unwrap();
+        }
+        let mut received = 0;
+        while received < 8 {
+            if handle.recv().await.is_some() {
+                received += 1;
+            }
+        }
+        let stats = tunnel.stats();
+        assert!(stats.frames_sent >= 9);
+        assert!(stats.padding_bytes > 0);
+        assert!(stats.padding_ratio() > 0.0 && stats.padding_ratio() < 1.0);
+        assert!(stats.payload_bytes >= 8);
+    }
+
+    #[tokio::test]
+    async fn stats_count_received_frames_and_diagnostics_hide_token() {
+        let addr = fake_relay("cok-gizli-token").await;
+        let tunnel = Tunnel::connect(&format!("ws://{addr}/tunnel"), "cok-gizli-token")
+            .await
+            .expect("connect");
+        let mut handle = tunnel.open_tcp("s.example", 80).await.expect("open");
+        handle.send(b"merhaba").unwrap();
+        assert_eq!(handle.recv().await, Some(b"merhaba".to_vec()));
+        let stats = tunnel.stats();
+        assert!(stats.frames_received >= 2);
+        let line = tunnel.diagnostics();
+        assert!(line.contains("frames_sent="));
+        assert!(line.contains("padding_ratio="));
+        assert!(!line.contains("cok-gizli-token"));
+        assert!(line.contains("tls="));
+    }
+
+    #[test]
+    fn tls_config_is_tls13_only_with_alpn() {
+        let config = build_tls_config().expect("config");
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 }

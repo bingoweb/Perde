@@ -128,13 +128,19 @@ impl Frame {
             return Err(FrameError::PaddingTooLarge(self.padding.len()));
         }
         let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len() + self.padding.len());
+        let padding_len = self.padding.len();
         out.push(self.kind.to_u8());
         out.push(0);
         out.extend_from_slice(&(self.padding.len() as u16).to_be_bytes());
         out.extend_from_slice(&self.stream_id.to_be_bytes());
         out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
         out.extend_from_slice(&self.payload);
-        out.extend_from_slice(&self.padding);
+        if padding_len > 0 {
+            let start = out.len();
+            out.resize(start + padding_len, 0);
+            use rand::RngExt;
+            rand::rng().fill(&mut out[start..]);
+        }
         Ok(out)
     }
 
@@ -247,12 +253,35 @@ mod tests {
     #[test]
     fn round_trip_with_padding() {
         let mut frame = Frame::new(FrameKind::Data, 7, b"hello".to_vec());
-        frame.padding = vec![0xAA; 33];
+        frame.padding = vec![0; 33];
         let bytes = frame.encode().expect("encode");
         assert_eq!(bytes.len(), HEADER_LEN + 5 + 33);
         let decoded = Frame::decode(&bytes).expect("decode");
         assert_eq!(decoded.payload, b"hello");
-        assert_eq!(decoded.padding, vec![0xAA; 33]);
+        assert_eq!(decoded.padding.len(), 33);
+    }
+
+    #[test]
+    fn padding_bytes_are_randomised_on_every_encode() {
+        let mut frame = Frame::new(FrameKind::Data, 7, b"hello".to_vec());
+        frame.padding = vec![0; 64];
+        let first = frame.encode().expect("encode");
+        let second = frame.encode().expect("encode");
+        let first_padding = &first[HEADER_LEN + 5..];
+        let second_padding = &second[HEADER_LEN + 5..];
+        assert_ne!(first_padding, second_padding);
+        assert!(first_padding.iter().any(|byte| *byte != 0));
+        assert_eq!(&first[..HEADER_LEN + 5], &second[..HEADER_LEN + 5]);
+    }
+
+    #[test]
+    fn pad_frames_round_trip() {
+        let mut frame = Frame::new(FrameKind::Pad, 0, Vec::new());
+        frame.padding = vec![0; 40];
+        let bytes = frame.encode().expect("encode");
+        let decoded = Frame::decode(&bytes).expect("decode");
+        assert_eq!(decoded.kind, FrameKind::Pad);
+        assert_eq!(decoded.padding.len(), 40);
     }
 
     #[test]

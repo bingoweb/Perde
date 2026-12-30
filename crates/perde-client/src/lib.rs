@@ -10,6 +10,7 @@ pub mod killswitch;
 pub mod model;
 pub mod text;
 pub mod tunnel;
+pub mod wire;
 
 #[cfg(windows)]
 pub mod tray;
@@ -29,6 +30,36 @@ pub const BUTTON_HEIGHT: i32 = 40;
 #[cfg(windows)]
 pub fn run() {
     ui::run();
+}
+
+/// Diagnostic command (`--tani`): connect with the saved configuration once and print
+/// the endpoint, negotiated TLS version and cipher, frame counters and padding ratio.
+/// Contains no packet content and no token.
+pub fn diagnose() {
+    let config = crate::config::load_from(&crate::config::config_path());
+    if config.server_url.is_empty() || config.token.is_empty() {
+        println!("perde --tani: config is incomplete (server_url/token)");
+        return;
+    }
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            println!("perde --tani: runtime error: {err}");
+            return;
+        }
+    };
+    runtime.block_on(async move {
+        match crate::tunnel::Tunnel::connect(&config.server_url, &config.token).await {
+            Ok(tunnel) => {
+                let _ = tunnel
+                    .resolve(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                    .await;
+                println!("{}", tunnel.diagnostics());
+                tunnel.close();
+            }
+            Err(err) => println!("perde --tani: connect failed: {err}"),
+        }
+    });
 }
 
 #[cfg(test)]

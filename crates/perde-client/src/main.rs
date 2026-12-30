@@ -2,7 +2,13 @@
 
 fn main() {
     #[cfg(windows)]
-    perde_client::run();
+    {
+        if std::env::args().any(|arg| arg == "--tani") {
+            perde_client::diagnose();
+            return;
+        }
+        perde_client::run();
+    }
 
     #[cfg(not(windows))]
     eprintln!("Perde is a Windows 11 application.");

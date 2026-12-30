@@ -176,6 +176,127 @@ pub fn parse_dns_packet(packet: &[u8]) -> Option<DnsRequest> {
     })
 }
 
+/// In-memory DNS cache keyed by the question section (name + type + class).
+#[derive(Debug, Default)]
+pub struct DnsCache {
+    entries: std::collections::HashMap<Vec<u8>, (Vec<u8>, std::time::Instant, std::time::Duration)>,
+}
+
+impl DnsCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Look up a cached answer that has not expired yet.
+    #[must_use]
+    pub fn get(&self, key: &[u8], now: std::time::Instant) -> Option<Vec<u8>> {
+        let (answer, inserted, ttl) = self.entries.get(key)?;
+        if now.saturating_duration_since(*inserted) < *ttl {
+            Some(answer.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Store an answer for its TTL (clamped to 1–3600 s, 60 s when no TTL is readable).
+    pub fn insert(&mut self, key: Vec<u8>, answer: Vec<u8>, now: std::time::Instant) {
+        let ttl = dns_answer_ttl(&answer).map_or(std::time::Duration::from_secs(60), |secs| {
+            std::time::Duration::from_secs(u64::from(secs.clamp(1, 3600)))
+        });
+        self.entries.insert(key, (answer, now, ttl));
+    }
+}
+
+/// Extract the question section (bytes after the 12-byte header up to the end of
+/// QNAME + QTYPE + QCLASS) as a cache key, or None for malformed packets.
+#[must_use]
+pub fn dns_question_key(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    loop {
+        let len = *query.get(pos)? as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if len > 63 {
+            return None;
+        }
+        pos = pos.checked_add(len)?;
+        if pos > query.len() {
+            return None;
+        }
+    }
+    let end = pos.checked_add(4)?;
+    if end > query.len() {
+        return None;
+    }
+    Some(query[12..end].to_vec())
+}
+
+/// Smallest TTL among the answer records of a DNS reply, if readable.
+#[must_use]
+pub fn dns_answer_ttl(answer: &[u8]) -> Option<u32> {
+    if answer.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([answer[4], answer[5]]) as usize;
+    let ancount = u16::from_be_bytes([answer[6], answer[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        loop {
+            let len = *answer.get(pos)? as usize;
+            if len & 0xC0 == 0xC0 {
+                pos += 2;
+                break;
+            }
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            pos += len;
+        }
+        pos += 4;
+    }
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..ancount {
+        // NAME
+        loop {
+            let len = *answer.get(pos)? as usize;
+            if len & 0xC0 == 0xC0 {
+                pos += 2;
+                break;
+            }
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            pos += len;
+        }
+        // TYPE(2) CLASS(2) TTL(4) RDLENGTH(2) RDATA
+        let rtype = u16::from_be_bytes([*answer.get(pos)?, *answer.get(pos + 1)?]);
+        let ttl = u32::from_be_bytes([
+            *answer.get(pos + 4)?,
+            *answer.get(pos + 5)?,
+            *answer.get(pos + 6)?,
+            *answer.get(pos + 7)?,
+        ]);
+        let rdlength = u16::from_be_bytes([*answer.get(pos + 8)?, *answer.get(pos + 9)?]) as usize;
+        pos += 10 + rdlength;
+        if rtype != 41 {
+            min_ttl = Some(min_ttl.map_or(ttl, |current| current.min(ttl)));
+        }
+    }
+    min_ttl
+}
+
 /// Run the bridge: accept rewritten TCP connections on `listener`, answer DNS requests.
 pub async fn run(
     listener: TcpListener,
@@ -186,9 +307,21 @@ pub async fn run(
 ) {
     let dns_tunnel = Arc::clone(&tunnel);
     tokio::spawn(async move {
+        let mut cache = DnsCache::new();
         while let Some(request) = dns_rx.recv().await {
-            let Ok(answer) = dns_tunnel.resolve(&request.query).await else {
-                continue;
+            let key = dns_question_key(&request.query);
+            let now = std::time::Instant::now();
+            let answer = match key.as_deref().and_then(|k| cache.get(k, now)) {
+                Some(cached) => cached,
+                None => match dns_tunnel.resolve(&request.query).await {
+                    Ok(answer) => {
+                        if let Some(k) = key {
+                            cache.insert(k, answer.clone(), now);
+                        }
+                        answer
+                    }
+                    Err(_) => continue,
+                },
             };
             if let Some(reply) = build_udp_reply(&request.packet, &answer) {
                 let _ = inject_tx.send(reply);
@@ -373,5 +506,39 @@ mod tests {
     #[test]
     fn loopback_is_localhost() {
         assert_eq!(loopback(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn dns_cache_returns_fresh_entries_and_expires() {
+        let now = std::time::Instant::now();
+        let mut cache = DnsCache::new();
+        let query = [
+            0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+            b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+        let key = dns_question_key(&query).expect("key");
+        let mut answer = vec![0u8; 12];
+        answer[5] = 1;
+        answer[7] = 1;
+        // Echo the question, then an A record whose name points to offset 12, TTL 30.
+        answer.extend_from_slice(&query[12..]);
+        answer.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 1, 2, 3, 4]);
+        assert_eq!(dns_answer_ttl(&answer), Some(30));
+        cache.insert(key.clone(), answer.clone(), now);
+        assert_eq!(cache.get(&key, now), Some(answer));
+        assert_eq!(
+            cache.get(&key, now + std::time::Duration::from_secs(31)),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_dns_packets_have_no_cache_key() {
+        assert_eq!(dns_question_key(&[]), None);
+        assert_eq!(dns_question_key(&[0u8; 12]), None);
+        assert_eq!(
+            dns_question_key(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 63]),
+            None
+        );
     }
 }

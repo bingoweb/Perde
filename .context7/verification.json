@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "verifiedAtUtc": "2026-12-30T04:07:57Z",
-  "scope": "1.5: windows-sys 0.101.0 CreateDIBSection (top-down 32-bit DIB, ppvbits) and CreateIconIndirect (ICONINFO with hbmColor/hbmMask) for the runtime tray icons",
+  "verifiedAtUtc": "2026-12-30T04:52:33Z",
+  "scope": "1.7: rustls 0.23.49 ClientConfig with_protocol_versions TLS13-only and ALPN alpn_protocols; negotiated cipher/version read from the ClientConnection",
   "libraries": [
     {
-      "libraryId": "/microsoft/windows-rs",
-      "verified": "2026-12-30 1.5: CreateDIBSection(hdc, &BITMAPINFO, DIB_RGB_COLORS, &mut bits, null, 0) fills the 32-bit pixel buffer and CreateIconIndirect(&ICONINFO{fIcon, hbmMask, hbmColor}) builds the HICON; both are gated by Win32_Graphics_Gdi + Win32_Foundation (query: \"windows-sys 0.101.0 CreateDIBSection BITMAPINFO top-down 32-bit and CreateIconIndirect ICONINFO with monochrome mask for a runtime-drawn HICON\")"
+      "libraryId": "/rustls/rustls",
+      "verified": "2026-12-30 1.7: ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]) restricts the client to TLS 1.3; config.alpn_protocols carries http/1.1 and the negotiated values are read from the connection after the handshake (query: \"rustls 0.23.49 ClientConfig builder_with_provider with_protocol_versions TLS13 only ALPN alpn_protocols and ClientConnection negotiated_cipher_suite protocol_version\")"
     }
   ],
   "vendorSources": []
