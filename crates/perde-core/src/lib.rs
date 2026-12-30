@@ -1,5 +1,6 @@
 //! Shared constants and tunnel framing for Perde.
 
+pub mod crypto;
 pub mod frame;
 
 /// Display name of the product.

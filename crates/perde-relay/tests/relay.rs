@@ -56,7 +56,34 @@ async fn recv(ws: &mut WebSocketStream<TcpStream>) -> Frame {
     }
 }
 
-async fn authenticated(addr: SocketAddr, token: &str) -> WebSocketStream<TcpStream> {
+/// Authenticated session: every frame after AuthOk is sealed with the
+/// end-to-end key derived from the token and the handshake nonce.
+struct Client {
+    ws: WebSocketStream<TcpStream>,
+    cipher: perde_core::crypto::SessionCipher,
+}
+
+impl Client {
+    async fn send(&mut self, frame: &Frame) {
+        let bytes = self.cipher.seal(frame).unwrap();
+        self.ws.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Frame {
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), self.ws.next())
+                .await
+                .expect("frame timeout")
+                .expect("stream ended")
+                .expect("websocket error");
+            if let Message::Binary(bytes) = msg {
+                return self.cipher.open(&bytes).expect("relay frame");
+            }
+        }
+    }
+}
+
+async fn authenticated(addr: SocketAddr, token: &str) -> Client {
     let mut ws = connect(addr).await;
     let challenge = recv(&mut ws).await;
     assert_eq!(challenge.kind, FrameKind::Challenge);
@@ -66,7 +93,10 @@ async fn authenticated(addr: SocketAddr, token: &str) -> WebSocketStream<TcpStre
     send(&mut ws, &Frame::new(FrameKind::Auth, 0, proof)).await;
     let ok = recv(&mut ws).await;
     assert_eq!(ok.kind, FrameKind::AuthOk);
-    ws
+    Client {
+        ws,
+        cipher: perde_core::crypto::SessionCipher::client(token, &challenge.payload),
+    }
 }
 
 async fn echo_server() -> u16 {
@@ -189,55 +219,69 @@ async fn malformed_frame_closes_the_connection() {
 async fn streams_relay_data_concurrently_and_close() {
     let echo_port = echo_server().await;
     let addr = start_relay("tok", vec![echo_port], true, "127.0.0.1:1".parse().unwrap()).await;
-    let mut ws = authenticated(addr, "tok").await;
+    let mut client = authenticated(addr, "tok").await;
 
-    send(
-        &mut ws,
-        &Frame::new(FrameKind::Open, 1, open_payload("127.0.0.1", echo_port)),
-    )
-    .await;
-    send(
-        &mut ws,
-        &Frame::new(FrameKind::Open, 2, open_payload("127.0.0.1", echo_port)),
-    )
-    .await;
-    let mut opened = [recv(&mut ws).await, recv(&mut ws).await];
+    client
+        .send(&Frame::new(
+            FrameKind::Open,
+            1,
+            open_payload("127.0.0.1", echo_port),
+        ))
+        .await;
+    client
+        .send(&Frame::new(
+            FrameKind::Open,
+            2,
+            open_payload("127.0.0.1", echo_port),
+        ))
+        .await;
+    let mut opened = [client.recv().await, client.recv().await];
     opened.sort_by_key(|f| f.stream_id);
     assert_eq!(opened[0].kind, FrameKind::OpenOk);
     assert_eq!(opened[1].kind, FrameKind::OpenOk);
     assert_eq!(opened[0].stream_id, 1);
     assert_eq!(opened[1].stream_id, 2);
 
-    send(&mut ws, &Frame::new(FrameKind::Data, 1, b"bir".to_vec())).await;
-    send(&mut ws, &Frame::new(FrameKind::Data, 2, b"iki".to_vec())).await;
-    let mut received = [recv(&mut ws).await, recv(&mut ws).await];
+    client
+        .send(&Frame::new(FrameKind::Data, 1, b"bir".to_vec()))
+        .await;
+    client
+        .send(&Frame::new(FrameKind::Data, 2, b"iki".to_vec()))
+        .await;
+    let mut received = [client.recv().await, client.recv().await];
     received.sort_by_key(|f| f.stream_id);
     assert_eq!(received[0].kind, FrameKind::Data);
     assert_eq!(received[0].payload, b"bir");
     assert_eq!(received[1].payload, b"iki");
 
-    send(&mut ws, &Frame::new(FrameKind::Close, 1, Vec::new())).await;
+    client
+        .send(&Frame::new(FrameKind::Close, 1, Vec::new()))
+        .await;
     let mut closed = Vec::new();
     while closed.is_empty() {
-        let frame = recv(&mut ws).await;
+        let frame = client.recv().await;
         if frame.kind == FrameKind::Close {
             closed.push(frame.stream_id);
         }
     }
     assert_eq!(closed, vec![1]);
-    send(&mut ws, &Frame::new(FrameKind::Close, 2, Vec::new())).await;
+    client
+        .send(&Frame::new(FrameKind::Close, 2, Vec::new()))
+        .await;
 }
 
 #[tokio::test]
 async fn disallowed_port_is_refused() {
     let addr = start_relay("tok", vec![80, 443], false, "127.0.0.1:1".parse().unwrap()).await;
-    let mut ws = authenticated(addr, "tok").await;
-    send(
-        &mut ws,
-        &Frame::new(FrameKind::Open, 1, open_payload("example.com", 22)),
-    )
-    .await;
-    let reply = recv(&mut ws).await;
+    let mut client = authenticated(addr, "tok").await;
+    client
+        .send(&Frame::new(
+            FrameKind::Open,
+            1,
+            open_payload("example.com", 22),
+        ))
+        .await;
+    let reply = client.recv().await;
     assert_eq!(reply.stream_id, 1);
     assert_eq!(reply.kind, FrameKind::OpenError);
     assert_eq!(reply.payload, b"port not allowed");
@@ -246,7 +290,7 @@ async fn disallowed_port_is_refused() {
 #[tokio::test]
 async fn private_and_loopback_targets_are_refused() {
     let addr = start_relay("tok", vec![80, 443], false, "127.0.0.1:1".parse().unwrap()).await;
-    let mut ws = authenticated(addr, "tok").await;
+    let mut client = authenticated(addr, "tok").await;
     for (id, host) in [
         (1u32, "127.0.0.1"),
         (2, "10.0.0.5"),
@@ -254,12 +298,10 @@ async fn private_and_loopback_targets_are_refused() {
         (4, "169.254.169.254"),
         (5, "::1"),
     ] {
-        send(
-            &mut ws,
-            &Frame::new(FrameKind::Open, id, open_payload(host, 80)),
-        )
-        .await;
-        let reply = recv(&mut ws).await;
+        client
+            .send(&Frame::new(FrameKind::Open, id, open_payload(host, 80)))
+            .await;
+        let reply = client.recv().await;
         assert_eq!(reply.stream_id, id);
         assert_eq!(reply.kind, FrameKind::OpenError, "host {host}");
         assert_eq!(reply.payload, b"address not allowed", "host {host}");
@@ -269,17 +311,21 @@ async fn private_and_loopback_targets_are_refused() {
 #[tokio::test]
 async fn bad_open_payload_and_stream_zero_are_refused() {
     let addr = start_relay("tok", vec![80], false, "127.0.0.1:1".parse().unwrap()).await;
-    let mut ws = authenticated(addr, "tok").await;
-    send(&mut ws, &Frame::new(FrameKind::Open, 1, vec![0x00])).await;
-    let reply = recv(&mut ws).await;
+    let mut client = authenticated(addr, "tok").await;
+    client
+        .send(&Frame::new(FrameKind::Open, 1, vec![0x00]))
+        .await;
+    let reply = client.recv().await;
     assert_eq!(reply.kind, FrameKind::OpenError);
     assert_eq!(reply.payload, b"bad open payload");
-    send(
-        &mut ws,
-        &Frame::new(FrameKind::Open, 0, open_payload("example.com", 80)),
-    )
-    .await;
-    let reply = recv(&mut ws).await;
+    client
+        .send(&Frame::new(
+            FrameKind::Open,
+            0,
+            open_payload("example.com", 80),
+        ))
+        .await;
+    let reply = client.recv().await;
     assert_eq!(reply.kind, FrameKind::OpenError);
     assert_eq!(reply.payload, b"stream id 0");
 }
@@ -297,13 +343,11 @@ async fn dns_query_reaches_upstream_and_answer_returns() {
         }
     });
     let addr = start_relay("tok", vec![80], false, upstream).await;
-    let mut ws = authenticated(addr, "tok").await;
-    send(
-        &mut ws,
-        &Frame::new(FrameKind::DnsQuery, 9, b"query".to_vec()),
-    )
-    .await;
-    let reply = recv(&mut ws).await;
+    let mut client = authenticated(addr, "tok").await;
+    client
+        .send(&Frame::new(FrameKind::DnsQuery, 9, b"query".to_vec()))
+        .await;
+    let reply = client.recv().await;
     assert_eq!(reply.kind, FrameKind::DnsResponse);
     assert_eq!(reply.stream_id, 9);
     assert_eq!(reply.payload, b"answer:query");
@@ -315,13 +359,11 @@ async fn dns_failure_returns_empty_payload() {
     let upstream = dead.local_addr().unwrap();
     drop(dead);
     let addr = start_relay("tok", vec![80], false, upstream).await;
-    let mut ws = authenticated(addr, "tok").await;
-    send(
-        &mut ws,
-        &Frame::new(FrameKind::DnsQuery, 3, b"query".to_vec()),
-    )
-    .await;
-    let reply = recv(&mut ws).await;
+    let mut client = authenticated(addr, "tok").await;
+    client
+        .send(&Frame::new(FrameKind::DnsQuery, 3, b"query".to_vec()))
+        .await;
+    let reply = client.recv().await;
     assert_eq!(reply.kind, FrameKind::DnsResponse);
     assert_eq!(reply.payload.len(), 0);
 }
@@ -336,19 +378,23 @@ async fn tcp_dns_reuses_configured_resolver_for_sequential_queries() {
         SocketAddr::from(([127, 0, 0, 1], port)),
     )
     .await;
-    let mut ws = authenticated(addr, "tok").await;
-    send(
-        &mut ws,
-        &Frame::new(FrameKind::Open, 5, open_payload("192.168.1.1", 53)),
-    )
-    .await;
-    assert_eq!(recv(&mut ws).await.kind, FrameKind::OpenOk);
+    let mut client = authenticated(addr, "tok").await;
+    client
+        .send(&Frame::new(
+            FrameKind::Open,
+            5,
+            open_payload("192.168.1.1", 53),
+        ))
+        .await;
+    assert_eq!(client.recv().await.kind, FrameKind::OpenOk);
     for id in [1, 2] {
         let query = vec![0, 2, 0, id];
-        send(&mut ws, &Frame::new(FrameKind::Data, 5, query.clone())).await;
+        client
+            .send(&Frame::new(FrameKind::Data, 5, query.clone()))
+            .await;
         let mut result = Vec::new();
         while result.len() < query.len() {
-            let reply = recv(&mut ws).await;
+            let reply = client.recv().await;
             assert_eq!(reply.kind, FrameKind::Data);
             result.extend(reply.payload);
         }

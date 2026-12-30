@@ -1,5 +1,12 @@
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args
+        .iter()
+        .position(|arg| arg == perde_client::watchdog::WATCHDOG_FLAG)
+    {
+        let pid = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        std::process::exit(perde_client::watchdog::run(pid));
+    }
     if let Some(pos) = args.iter().position(|arg| arg == "--duman") {
         #[cfg(windows)]
         unsafe {
@@ -10,6 +17,32 @@ fn main() {
         let seconds = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(30);
         let config_override = args.get(pos + 2).map(String::as_str);
         perde_client::smoke(seconds, config_override);
+        return;
+    }
+    if args.iter().any(|arg| arg == "--dns-test") {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+        let config_override = args
+            .iter()
+            .position(|arg| arg == "--dns-test")
+            .and_then(|pos| args.get(pos + 1))
+            .map(String::as_str);
+        perde_client::dns_test(config_override);
+        return;
+    }
+    if let Some(pos) = args.iter().position(|arg| arg == "--yuk") {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+        let seconds = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(20);
+        perde_client::load_test(seconds);
         return;
     }
     if args.iter().any(|arg| arg == "--tani" || arg == "--surum") {

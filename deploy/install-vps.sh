@@ -25,6 +25,17 @@ PERDE_DNS_UPSTREAM=1.1.1.1:53
 EOF
   chown perde:perde /etc/perde/perde.env
   chmod 0600 /etc/perde/perde.env
+else
+  # Migrate older installations: TCP DNS (port 53) must be allowed through the relay.
+  if grep -q '^PERDE_ALLOWED_PORTS=' /etc/perde/perde.env; then
+    if ! grep -qE '^PERDE_ALLOWED_PORTS=(.*,)?53(,|$)' /etc/perde/perde.env; then
+      sed -i -E 's/^PERDE_ALLOWED_PORTS=(.*)$/PERDE_ALLOWED_PORTS=\1,53/' /etc/perde/perde.env
+    fi
+  else
+    echo "PERDE_ALLOWED_PORTS=80,443,53" >> /etc/perde/perde.env
+  fi
+  chown perde:perde /etc/perde/perde.env
+  chmod 0600 /etc/perde/perde.env
 fi
 
 install -o root -g root -m 0644 "$SCRIPT_DIR/perde-relay.service" /etc/systemd/system/perde-relay.service

@@ -31,3 +31,18 @@
 - [ ] Kopma, elle kesme ve çıkıştan sonra üç profilin önceki değerleriyle eşleştiği denetlenmeli. Varsayılan çıkışın engellenmesi mevcut açık izin kurallarını kaldırmaz. Özel izinlerin bulunduğu bir makinede tam engelleme varsayılmamalı.
 - [ ] Uzun süreli yük altında bellek, başarısız akış sayısı ve gecikme ölçülmeli. Gerçek çalışan dosyalarla güncelleme ve geri dönüş denenmeli.
 - [ ] Mevcut sunucunun sürümü ve DNS ayarı ayrıca doğrulanmalı. Bu çalışmada canlı sunucuya bağlanılmadı.
+
+## Ürün hedefi denetimi — 30 Aralık 2026 sonrası
+
+`Perde-Amac-Denetimi.md` içindeki P0/P1 maddelerinin kapanışı (asistan, kullanıcı talimatı "bu hataların tümünü en son ve modern yöntemleri araştırarak çöz"):
+
+| Öncelik | Denetim bulgusu | Yapılan ve doğrulama |
+|---|---|---|
+| P0 | Canlı sunucu eski (0.1.0), VPS kurulum adımı yok | Relay v0.1.5 VPS'e kuruldu (/healthz artık sürümü bildiriyor); `release.yml` içine `deploy` işi eklendi: imzalı manifest doğrulanır, relay VPS'e kopyalanır, kurulum betiği çalıştırılır ve `/healthz` yayımlanan sürümü döndürene kadar beklenir. |
+| P0 | TCP DNS için ayar geçişi yok | `install-vps.sh` eski `perde.env` dosyasına 53 portunu ekler; VPS'te etkin değer `80,443,53` olarak doğrulandı. `--dns-test` komutu UDP ve TCP DNS'i ayrı ayrı sınar. |
+| P0 | Çökmede koruma garantisi yok | `--bekci` gözcü süreci eklendi: istemci beklenmedik biçimde sonlanırsa ve kill switch açıksa varsayılan çıkış engelini yeniden uygular; temiz çıkışta ve kill switch kapalıyken hiçbir şey yapmaz. Normal çıkış önceki yerel politika değerlerini geri yükler. |
+| P0 | "Bağlı" veri akışının kanıtı değil | `health.rs` sayaçları: web/DNS başarı, gönderim hatası, düşen DNS, son başarılı aktarım zamanı. Kalıcı hata (16 ardışık hata veya 500 düşen DNS) bağlantıyı hata durumuna geçirir; ana ekran ikinci satırı sayaçları gösterir. |
+| P1 | HTTP/3 (UDP 443) kapsam dışı | Ürün kararı ADR-0007'de: QUIC tünelin taşıyamadığı protokol olarak Perde çalışırken `Perde QUIC Engeli` kuralıyla engellenir, tarayıcılar TCP üzerinden tünele devam eder. Ürün ve sürüm metinleri kapsamı açıkça belirtir. |
+| P1 | Başlangıçta DNS boşluğu | Relay adı ilk bağlantıda DoH (1.1.1.1, IP ile TLS) üzerinden çözülür; bağlantı çözülen IP'ye kurulur. DoH başarısız olursa sistem çözümleyicisine düşülür. |
+| P1 | Gizlilik tanımı net değil | Uçtan uca şifreleme eklendi (`perde-core/src/crypto.rs`: HKDF-SHA256 + ChaCha20-Poly1305, yön başına sayaç, başlık AAD). Cloudflare ve ağ yolu yalnız şifreli metin, boy ve zamanı görür; ISS yalnızca TLS 1.3 bağlantısını ve paket boyu/zamanını görür. ADR-0007 ve PRODUCT'ta belgelendi. |
+| P1 | Yük sınırları ölçülmemiş | `--yuk <saniye>` komutu 4 eşzamanlı indirme + 4 DNS döngüsü çalıştırır; başarısızlık, p50/p95, RSS ve CPU süresini yazar. Sonuçlar STATUS günlüğündedir. |

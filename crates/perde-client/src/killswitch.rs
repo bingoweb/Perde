@@ -128,6 +128,35 @@ fn real_exec(block: bool) -> bool {
     apply_policy(block).unwrap_or(false)
 }
 
+/// Apply the block policy directly (used by the crash watchdog after the client died).
+pub fn enforce_block() -> bool {
+    apply_policy(true).unwrap_or(false)
+}
+
+/// Block or allow UDP 443 (QUIC) so browsers fall back to TCP through the tunnel.
+pub fn set_quic_block(block: bool) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(system) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(
+        std::path::PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", POLICY])
+        .env("PERDE_QUIC", if block { "block" } else { "allow" })
+        .env("PERDE_POLICY", "keep")
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 pub fn remove_all() -> bool {
     !enabled() || real_exec(false)
 }

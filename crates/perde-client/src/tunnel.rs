@@ -3,6 +3,7 @@
 use crate::auth;
 use crate::wire::FragmentStream;
 use futures_util::{SinkExt, StreamExt};
+use perde_core::crypto::SessionCipher;
 use perde_core::frame::{Frame, FrameKind, open_payload};
 use std::collections::HashMap;
 use std::fmt;
@@ -172,6 +173,68 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), TunnelError> {
     Ok((uses_tls, host, port, path))
 }
 
+/// Parse the JSON answers of a DNS-over-HTTPS lookup into IP addresses.
+#[must_use]
+pub fn parse_doh_answers(body: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(answers) = value.get("Answer").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let wanted = if ipv6 { 28 } else { 1 };
+    answers
+        .iter()
+        .filter(|entry| entry.get("type").and_then(serde_json::Value::as_u64) == Some(wanted))
+        .filter_map(|entry| entry.get("data").and_then(serde_json::Value::as_str))
+        .filter_map(|data| data.parse::<std::net::IpAddr>().ok())
+        .collect()
+}
+
+fn doh_query(host: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
+    let kind = if ipv6 { "AAAA" } else { "A" };
+    let url = format!("https://1.1.1.1/dns-query?name={host}&type={kind}");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let Ok(mut response) = agent
+        .get(&url)
+        .header("accept", "application/dns-json")
+        .call()
+    else {
+        return Vec::new();
+    };
+    let Ok(bytes) = response.body_mut().read_to_vec() else {
+        return Vec::new();
+    };
+    parse_doh_answers(&String::from_utf8_lossy(&bytes), ipv6)
+}
+
+/// Resolve the relay host without asking the local (ISP) DNS resolver: the query
+/// goes directly over TLS to Cloudflare's DoH endpoint by IP address. Falls back
+/// to the system resolver only when DoH fails completely.
+pub async fn resolve_relay_host(host: &str) -> Vec<std::net::IpAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return vec![ip];
+    }
+    let lookup = host.to_owned();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let mut ips = doh_query(&lookup, false);
+        ips.extend(doh_query(&lookup, true));
+        ips
+    })
+    .await
+    .unwrap_or_default();
+    if !resolved.is_empty() {
+        return resolved;
+    }
+    tokio::net::lookup_host((host, 443)).await.map_or_else(
+        |_| Vec::new(),
+        |addrs| addrs.map(|addr| addr.ip()).collect(),
+    )
+}
+
 /// Build the TLS client configuration: TLS 1.3 only, WebPKI roots, ALPN http/1.1,
 /// aws-lc-rs provider (post-quantum key exchange). No custom roots, no pinning.
 pub fn build_tls_config() -> Result<rustls::ClientConfig, TunnelError> {
@@ -214,9 +277,25 @@ impl Tunnel {
     /// Connect to the relay at `url` and authenticate with `token`.
     pub async fn connect(url: &str, token: &str) -> Result<Self, TunnelError> {
         let (uses_tls, host, port, path) = parse_url(url)?;
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
-            .await
-            .map_err(|_| TunnelError::Timeout("connect"))??;
+        // Resolve the relay over DoH by IP first so the first name lookup of the
+        // session does not go to the local ISP resolver.
+        let addresses = resolve_relay_host(&host).await;
+        if addresses.is_empty() {
+            return Err(TunnelError::BadUrl("host could not be resolved"));
+        }
+        let mut last_error = None;
+        let mut connected = None;
+        for ip in addresses {
+            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, port))).await {
+                Ok(Ok(stream)) => {
+                    connected = Some(stream);
+                    break;
+                }
+                Ok(Err(err)) => last_error = Some(TunnelError::Io(err)),
+                Err(_) => last_error = Some(TunnelError::Timeout("connect")),
+            }
+        }
+        let tcp = connected.ok_or_else(|| last_error.unwrap_or(TunnelError::Timeout("connect")))?;
         let local_port = tcp.local_addr().map_or(0, |addr| addr.port());
         let _ = tcp.set_nodelay(true);
         if uses_tls {
@@ -600,6 +679,7 @@ where
     let writer_closed = Arc::clone(&closed);
     let (mut sink, mut source) = ws.split();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(256);
+    let mut writer_cipher = SessionCipher::client(token, &challenge.payload);
 
     tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
@@ -617,7 +697,9 @@ where
             };
             match command {
                 Command::Frame(frame) => {
-                    let Ok(bytes) = frame.encode() else {
+                    // Every frame after the handshake is sealed with the end-to-end key,
+                    // so Cloudflare and the network path see only ciphertext.
+                    let Ok(bytes) = writer_cipher.seal(&frame) else {
                         continue;
                     };
                     if !matches!(
@@ -651,6 +733,7 @@ where
         Arc::clone(&closed),
         Arc::clone(&counters),
     );
+    let mut reader_cipher = SessionCipher::client(token, &challenge.payload);
     tokio::spawn(async move {
         let (streams, open_waiters, dns_waiters, closed, counters) = reader;
         while let Ok(Some(message)) =
@@ -662,7 +745,7 @@ where
             let Message::Binary(bytes) = message else {
                 continue;
             };
-            let Ok(frame) = Frame::decode(&bytes) else {
+            let Ok(frame) = reader_cipher.open(&bytes) else {
                 break;
             };
             counters.frames_received.fetch_add(1, Ordering::Relaxed);
@@ -790,6 +873,30 @@ mod tests {
         }
     }
 
+    async fn send_sealed<S>(ws: &mut WebSocketStream<S>, cipher: &mut SessionCipher, frame: Frame)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let bytes = cipher.seal(&frame).unwrap();
+        ws.send(Message::Binary(bytes.into())).await.unwrap();
+    }
+
+    async fn next_sealed<S>(
+        ws: &mut WebSocketStream<S>,
+        cipher: &mut SessionCipher,
+    ) -> Option<Frame>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        loop {
+            match ws.next().await? {
+                Ok(Message::Binary(bytes)) => return Some(cipher.open(&bytes).unwrap()),
+                Ok(_) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
     async fn fake_relay(token: &'static str) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -812,12 +919,14 @@ mod tests {
                         return;
                     }
                     send_frame(&mut ws, Frame::new(FrameKind::AuthOk, 0, Vec::new())).await;
-                    while let Some(frame) = next_frame(&mut ws).await {
+                    let mut cipher = SessionCipher::server(token, &nonce(5));
+                    while let Some(frame) = next_sealed(&mut ws, &mut cipher).await {
                         match frame.kind {
                             FrameKind::Open => {
                                 let Ok((host, _port)) = parse_open_payload(&frame.payload) else {
-                                    send_frame(
+                                    send_sealed(
                                         &mut ws,
+                                        &mut cipher,
                                         Frame::new(
                                             FrameKind::OpenError,
                                             frame.stream_id,
@@ -828,8 +937,9 @@ mod tests {
                                     continue;
                                 };
                                 if host == "refuse.example" {
-                                    send_frame(
+                                    send_sealed(
                                         &mut ws,
+                                        &mut cipher,
                                         Frame::new(
                                             FrameKind::OpenError,
                                             frame.stream_id,
@@ -839,22 +949,25 @@ mod tests {
                                     .await;
                                     continue;
                                 }
-                                send_frame(
+                                send_sealed(
                                     &mut ws,
+                                    &mut cipher,
                                     Frame::new(FrameKind::OpenOk, frame.stream_id, Vec::new()),
                                 )
                                 .await;
                             }
                             FrameKind::Data => {
-                                send_frame(
+                                send_sealed(
                                     &mut ws,
+                                    &mut cipher,
                                     Frame::new(FrameKind::Data, frame.stream_id, frame.payload),
                                 )
                                 .await;
                             }
                             FrameKind::Close => {
-                                send_frame(
+                                send_sealed(
                                     &mut ws,
+                                    &mut cipher,
                                     Frame::new(FrameKind::Close, frame.stream_id, Vec::new()),
                                 )
                                 .await;
@@ -862,8 +975,9 @@ mod tests {
                             FrameKind::DnsQuery => {
                                 let mut answer = b"answer:".to_vec();
                                 answer.extend_from_slice(&frame.payload);
-                                send_frame(
+                                send_sealed(
                                     &mut ws,
+                                    &mut cipher,
                                     Frame::new(FrameKind::DnsResponse, frame.stream_id, answer),
                                 )
                                 .await;
@@ -875,6 +989,18 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[test]
+    fn parses_doh_answers() {
+        let body = r#"{"Status":0,"Answer":[{"name":"perde.example","type":5,"data":"cname.example."},{"name":"x","type":1,"data":"93.184.216.34"}]}"#;
+        let ips = parse_doh_answers(body, false);
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips[0].to_string(), "93.184.216.34");
+        let body6 = r#"{"Answer":[{"type":28,"data":"2606:4700:4700::1111"}]}"#;
+        assert_eq!(parse_doh_answers(body6, true).len(), 1);
+        assert!(parse_doh_answers("not json", false).is_empty());
+        assert!(parse_doh_answers("{}", false).is_empty());
     }
 
     #[test]
@@ -956,6 +1082,7 @@ mod tests {
                 Arc::default(),
                 rx,
                 tx,
+                Arc::new(crate::health::TrafficHealth::new()),
             ));
             tokio::task::yield_now().await;
             bridge.abort();

@@ -1,6 +1,7 @@
 //! Local bridge: accepts TCP connections rewritten by the capture layer, pipes them
 //! through the tunnel, and answers DNS requests.
 
+use crate::health::TrafficHealth;
 use crate::tunnel::Tunnel;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -487,6 +488,7 @@ async fn answer_dns(
     cache: Arc<Mutex<DnsCache>>,
     tx: InjectSender,
     tunnel: Arc<Tunnel>,
+    health: Arc<TrafficHealth>,
 ) {
     // Only cache standard recursive questions without EDNS options.
     let key = dns_question_key(&request.query).filter(|k| {
@@ -505,6 +507,7 @@ async fn answer_dns(
     } else {
         match tunnel.resolve(&request.query).await {
             Ok(answer) => {
+                health.record_dns_ok();
                 if let Some(k) = key {
                     cache.lock().expect("dns cache").insert(
                         k,
@@ -514,10 +517,13 @@ async fn answer_dns(
                 }
                 answer
             }
-            Err(_) => match servfail_for(&request.query) {
-                Some(a) => a,
-                None => return,
-            },
+            Err(_) => {
+                health.record_dns_error();
+                match servfail_for(&request.query) {
+                    Some(a) => a,
+                    None => return,
+                }
+            }
         }
     };
     let reply = if request.packet.first().is_some_and(|b| b >> 4 == 6) {
@@ -537,8 +543,10 @@ pub async fn run(
     ports: Arc<PortMap>,
     mut dns_rx: mpsc::Receiver<DnsRequest>,
     inject_tx: InjectSender,
+    health: Arc<TrafficHealth>,
 ) {
     let dns_tunnel = Arc::clone(&tunnel);
+    let dns_health = Arc::clone(&health);
     let mut set = tokio::task::JoinSet::new();
     set.spawn(async move {
         let cache = Arc::new(Mutex::new(DnsCache::new()));
@@ -550,7 +558,7 @@ pub async fn run(
                 }
                 req = dns_rx.recv(), if work.len() < 32 => {
                     let Some(request) = req else { break };
-                    work.spawn(answer_dns(request, Arc::clone(&cache), inject_tx.clone(), Arc::clone(&dns_tunnel)));
+                    work.spawn(answer_dns(request, Arc::clone(&cache), inject_tx.clone(), Arc::clone(&dns_tunnel), Arc::clone(&dns_health)));
                 }
             }
         }
@@ -558,6 +566,7 @@ pub async fn run(
     for listener in listeners {
         let tunnel = Arc::clone(&tunnel);
         let ports = Arc::clone(&ports);
+        let listener_health = Arc::clone(&health);
         set.spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
@@ -570,8 +579,9 @@ pub async fn run(
                 };
                 let tunnel = Arc::clone(&tunnel);
                 let ports = Arc::clone(&ports);
+                let connection_health = Arc::clone(&listener_health);
                 connections.spawn(async move {
-                    handle_connection(stream, peer, tunnel, ports).await;
+                    handle_connection(stream, peer, tunnel, ports, connection_health).await;
                 });
             }
         });
@@ -584,12 +594,14 @@ async fn handle_connection(
     peer: SocketAddr,
     tunnel: Arc<Tunnel>,
     ports: Arc<PortMap>,
+    health: Arc<TrafficHealth>,
 ) {
     let Some(target) = ports.accept(peer) else {
         return;
     };
     let _ = stream.set_nodelay(true);
     let Ok(mut handle) = tunnel.open_tcp(&target.host, target.port).await else {
+        health.record_tcp_error();
         ports.remove(peer.port());
         return;
     };
@@ -607,8 +619,10 @@ async fn handle_connection(
                     Err(_) => break,
                     Ok(read) => {
                         if handle.send(&buf[..read]).await.is_err() {
+                            health.record_tcp_error();
                             break;
                         }
+                        health.record_tcp_ok();
                     }
                 }
             }
@@ -616,8 +630,10 @@ async fn handle_connection(
                 match chunk {
                     Some(chunk) => {
                         if writer.write_all(&chunk).await.is_err() {
+                            health.record_tcp_error();
                             break;
                         }
+                        health.record_tcp_ok();
                     }
                     None => break,
                 }

@@ -179,3 +179,62 @@ jobs:
           git add Cargo.toml Cargo.lock
           git commit -m "Sürüm $VERSION yayımlandı"
           git push origin HEAD:main
+
+  # Installs the just-published relay on the VPS and verifies that the public
+  # health endpoint reports the released version (deployment is part of a release).
+  deploy:
+    needs: [publish]
+    if: "!startsWith(github.event.head_commit.message, 'Sürüm')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Deploy relay to the VPS and verify healthz
+        env:
+          VPS_HOST: ${{ secrets.PERDE_VPS_HOST }}
+          VPS_KEY: ${{ secrets.PERDE_VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.PERDE_VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VPS_HOST:-}" ] || [ -z "${VPS_KEY:-}" ]; then
+            echo "VPS deploy secrets are missing; skipping the relay deployment."
+            exit 0
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VPS_KEY" > ~/.ssh/perde_vps
+          chmod 600 ~/.ssh/perde_vps
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts_perde
+          chmod 600 ~/.ssh/known_hosts_perde
+          TAG=$(gh release view --repo bingoweb/Perde --json tagName --jq .tagName)
+          VERSION="${TAG#v}"
+          echo "Deploying $TAG to $VPS_HOST"
+          mkdir -p dist
+          gh release download "$TAG" --repo bingoweb/Perde -D dist -p perde-relay -p manifest.json -p manifest.json.sig
+          # Verify the signed manifest before installing (same public key as the client).
+          printf '302a300506032b6570032100' | xxd -r -p > pub.der
+          printf '%s' "igG+sOUC7evbIoPcuAkkD4Ca+H0jT600Bxad/Z35HFw=" | base64 -d >> pub.der
+          openssl pkey -pubin -inform DER -in pub.der -out pub.pem
+          base64 -d dist/manifest.json.sig > manifest.sig
+          openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in dist/manifest.json -sigfile manifest.sig
+          EXPECTED=$(python3 -c "import json;print(json.load(open('dist/manifest.json'))['files']['perde-relay']['sha256'])")
+          ACTUAL=$(sha256sum dist/perde-relay | cut -d' ' -f1)
+          [ "$EXPECTED" = "$ACTUAL" ]
+          SSH="ssh -i ~/.ssh/perde_vps -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts_perde root@$VPS_HOST"
+          SCP="scp -i ~/.ssh/perde_vps -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts_perde"
+          $SCP dist/perde-relay "root@$VPS_HOST:/root/perde-relay"
+          $SCP deploy/install-vps.sh deploy/perde-relay.service "root@$VPS_HOST:/root/perde-deploy/"
+          $SSH "cd /root/perde-deploy && sed -i 's/\r$//' install-vps.sh && chmod +x install-vps.sh && bash install-vps.sh /root/perde-relay >/dev/null && systemctl is-active perde-relay"
+          for i in $(seq 1 18); do
+            BODY=$(curl -fsS -m 10 https://perde.taylansoylu.tech/healthz || true)
+            if echo "$BODY" | grep -q "\"version\":\"$VERSION\""; then
+              echo "healthz verified: $BODY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "healthz did not report $VERSION: $BODY"
+          exit 1

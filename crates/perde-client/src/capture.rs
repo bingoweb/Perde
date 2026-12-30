@@ -4,6 +4,7 @@
 //! module drives WinDivert with them; other platforms get a stub.
 
 use crate::bridge::{DnsRequest, PortMap, Target, parse_dns_packet, parse_dns_packet_v6};
+use crate::health::TrafficHealth;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -267,16 +268,30 @@ impl Capture {
         ports: Arc<PortMap>,
         dns_tx: tokio::sync::mpsc::Sender<DnsRequest>,
         inject_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        health: Arc<TrafficHealth>,
     ) -> Result<Self, String> {
         #[cfg(windows)]
         {
-            let inner =
-                win::WinCapture::start(bridge_port, exclude_local_port, ports, dns_tx, inject_rx)?;
+            let inner = win::WinCapture::start(
+                bridge_port,
+                exclude_local_port,
+                ports,
+                dns_tx,
+                inject_rx,
+                health,
+            )?;
             Ok(Self { inner })
         }
         #[cfg(not(windows))]
         {
-            let _ = (bridge_port, exclude_local_port, ports, dns_tx, inject_rx);
+            let _ = (
+                bridge_port,
+                exclude_local_port,
+                ports,
+                dns_tx,
+                inject_rx,
+                health,
+            );
             Err("capture is only available on Windows".to_owned())
         }
     }
@@ -306,7 +321,9 @@ mod win {
         handle_return_ipv6,
     };
     use crate::bridge::{DnsRequest, PortMap};
+    use crate::health::TrafficHealth;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
     use tokio::sync::mpsc;
     use windivert_sys::{self as sys, address::WINDIVERT_ADDRESS as Address};
@@ -352,16 +369,17 @@ mod win {
             Some((buffer.get(..len as usize)?.to_vec(), address))
         }
 
-        fn send(&self, data: Vec<u8>, address: &Address) {
+        fn send(&self, data: Vec<u8>, address: &Address) -> bool {
             // SAFETY: synchronous call borrows both buffers until it returns.
             unsafe {
-                let _ = sys::WinDivertSend(
+                sys::WinDivertSend(
                     self.0,
                     data.as_ptr().cast(),
                     data.len() as u32,
                     std::ptr::null_mut(),
                     address,
-                );
+                )
+                .as_bool()
             }
         }
 
@@ -387,6 +405,7 @@ mod win {
         worker: Option<JoinHandle<()>>,
         returner: Option<JoinHandle<()>>,
         injector: Option<tokio::task::JoinHandle<()>>,
+        stopping: Arc<AtomicBool>,
     }
 
     impl WinCapture {
@@ -396,6 +415,7 @@ mod win {
             ports: Arc<PortMap>,
             dns_tx: mpsc::Sender<DnsRequest>,
             mut inject_rx: mpsc::Receiver<Vec<u8>>,
+            health: Arc<TrafficHealth>,
         ) -> Result<Self, String> {
             let filter = super::outbound_filter(exclude_local_port);
             let outbound = Arc::new(SharedHandle::new(&filter)?);
@@ -407,9 +427,12 @@ mod win {
                 worker: None,
                 returner: None,
                 injector: None,
+                stopping: Arc::new(AtomicBool::new(false)),
             };
+            let worker_out_health = Arc::clone(&health);
             let worker_out = Arc::clone(&capture.outbound);
             let worker_ports = Arc::clone(&ports);
+            let worker_stopping = Arc::clone(&capture.stopping);
             let worker = std::thread::Builder::new()
                 .name("perde-capture-out".to_owned())
                 .spawn(move || {
@@ -453,10 +476,16 @@ mod win {
                                         super::refresh_ipv6_transport(&mut data, 6);
                                     }
                                 }
-                                worker_out.send(data, &address);
+                                if worker_out.send(data, &address) {
+                                    worker_out_health.record_tcp_ok();
+                                } else {
+                                    worker_out_health.record_tcp_error();
+                                }
                             }
                             Some(Action::Dns(request)) => {
-                                let _ = dns_tx.try_send(request);
+                                if dns_tx.try_send(request).is_err() {
+                                    worker_out_health.record_dropped_dns();
+                                }
                             }
                             // Unsupported IPv6 extension chains must not escape
                             // directly when the filter matched an in-scope flow.
@@ -465,15 +494,22 @@ mod win {
                             {
                                 continue;
                             }
-                            None => worker_out.send(data, &address),
+                            None => {
+                                let _ = worker_out.send(data, &address);
+                            }
                         }
+                    }
+                    if !worker_stopping.load(Ordering::Relaxed) {
+                        worker_out_health.fail("capture worker stopped");
                     }
                 })
                 .map_err(|err| format!("cannot start capture thread: {err}"))?;
 
             capture.worker = Some(worker);
+            let worker_in_health = Arc::clone(&health);
             let worker_in = Arc::clone(&capture.inbound);
             let worker_ports = Arc::clone(&ports);
+            let worker_in_stopping = Arc::clone(&capture.stopping);
             let returner = std::thread::Builder::new()
                 .name("perde-capture-in".to_owned())
                 .spawn(move || {
@@ -491,13 +527,21 @@ mod win {
                         }
                         let mut inbound = address;
                         inbound.set_outbound(false);
-                        worker_in.send(data, &inbound);
+                        if worker_in.send(data, &inbound) {
+                            worker_in_health.record_tcp_ok();
+                        } else {
+                            worker_in_health.record_tcp_error();
+                        }
+                    }
+                    if !worker_in_stopping.load(Ordering::Relaxed) {
+                        worker_in_health.fail("return worker stopped");
                     }
                 })
                 .map_err(|err| format!("cannot start return thread: {err}"))?;
 
             capture.returner = Some(returner);
             let inject_out = Arc::clone(&capture.outbound);
+            let inject_health = Arc::clone(&health);
             capture.injector = Some(
                 tokio::runtime::Handle::try_current()
                     .map_err(|err| err.to_string())?
@@ -506,7 +550,9 @@ mod win {
                             let mut address = Address::default();
                             address.set_outbound(false);
                             address.set_ipv6(reply.first().is_some_and(|b| b >> 4 == 6));
-                            inject_out.send(reply, &address);
+                            if !inject_out.send(reply, &address) {
+                                inject_health.record_tcp_error();
+                            }
                         }
                     }),
             );
@@ -523,6 +569,7 @@ mod win {
         }
 
         pub fn stop(&mut self) {
+            self.stopping.store(true, Ordering::Relaxed);
             if let Some(injector) = self.injector.take() {
                 injector.abort();
             }

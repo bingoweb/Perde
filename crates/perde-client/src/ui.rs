@@ -941,6 +941,7 @@ mod platform {
             });
             crate::autostart::set_execution_enabled(true);
             crate::killswitch::set_execution_enabled(true);
+            crate::watchdog::set_execution_enabled(true);
             with_ui(|ui| {
                 ui.app.start();
                 refresh_tray(ui);

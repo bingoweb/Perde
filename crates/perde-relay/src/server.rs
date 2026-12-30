@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use perde_core::PROTOCOL_VERSION;
+use perde_core::crypto::SessionCipher;
 use perde_core::frame::{Frame, FrameKind, parse_open_payload};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -118,7 +119,8 @@ async fn tunnel(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl Int
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-async fn send_frame(
+/// Plaintext frame used only during the handshake (Challenge, Auth, AuthOk, AuthFail).
+async fn send_raw(
     socket: &mut WebSocket,
     kind: FrameKind,
     stream_id: u32,
@@ -133,7 +135,7 @@ async fn send_frame(
         .is_ok()
 }
 
-async fn recv_frames(socket: &mut WebSocket) -> Option<Result<Frame, ()>> {
+async fn recv_raw(socket: &mut WebSocket) -> Option<Result<Frame, ()>> {
     loop {
         match socket.recv().await {
             Some(Ok(Message::Binary(bytes))) => {
@@ -145,13 +147,46 @@ async fn recv_frames(socket: &mut WebSocket) -> Option<Result<Frame, ()>> {
     }
 }
 
+/// Sealed frame for everything after the handshake: the payload is encrypted
+/// end to end between client and relay, invisible to Cloudflare and the path.
+async fn send_sealed(
+    socket: &mut WebSocket,
+    cipher: &mut SessionCipher,
+    kind: FrameKind,
+    stream_id: u32,
+    payload: Vec<u8>,
+) -> bool {
+    let Ok(bytes) = cipher.seal(&Frame::new(kind, stream_id, payload)) else {
+        return false;
+    };
+    socket
+        .send(Message::Binary(Bytes::from(bytes)))
+        .await
+        .is_ok()
+}
+
+async fn recv_sealed(
+    socket: &mut WebSocket,
+    cipher: &mut SessionCipher,
+) -> Option<Result<Frame, ()>> {
+    loop {
+        match socket.recv().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                return Some(cipher.open(&bytes).map_err(|_| ()));
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_))) => {}
+            Some(Ok(Message::Close(_)) | Err(_)) | None => return None,
+        }
+    }
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let nonce = auth::new_nonce();
-    if !send_frame(&mut socket, FrameKind::Challenge, 0, nonce.to_vec()).await {
+    if !send_raw(&mut socket, FrameKind::Challenge, 0, nonce.to_vec()).await {
         return;
     }
     // An unauthenticated peer must answer within 10 seconds or the socket is closed.
-    let auth_result = tokio::time::timeout(Duration::from_secs(10), recv_frames(&mut socket)).await;
+    let auth_result = tokio::time::timeout(Duration::from_secs(10), recv_raw(&mut socket)).await;
     let ok = match auth_result {
         Ok(Some(Ok(frame))) => {
             frame.kind == FrameKind::Auth
@@ -161,13 +196,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         _ => false,
     };
     if !ok {
-        send_frame(&mut socket, FrameKind::AuthFail, 0, Vec::new()).await;
+        send_raw(&mut socket, FrameKind::AuthFail, 0, Vec::new()).await;
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
-    if !send_frame(&mut socket, FrameKind::AuthOk, 0, Vec::new()).await {
+    if !send_raw(&mut socket, FrameKind::AuthOk, 0, Vec::new()).await {
         return;
     }
+    let mut cipher = SessionCipher::server(&state.config.token, &nonce);
 
     // Only this loop writes the WebSocket. An outstanding dial reserves its id
     // but never blocks unrelated streams. Dropping the set cancels every worker.
@@ -180,7 +216,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             result = workers.join_next(), if !workers.is_empty() => {
                 if result.is_some_and(|r| r.is_err()) { break; }
             }
-            incoming = recv_frames(&mut socket) => {
+            incoming = recv_sealed(&mut socket, &mut cipher) => {
                 let Some(Ok(frame)) = incoming else { break };
                 let id = frame.stream_id;
                 match frame.kind {
@@ -195,7 +231,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             None
                         };
                         if let Some(msg) = error {
-                            if !send_frame(&mut socket, FrameKind::OpenError, id, msg.as_bytes().to_vec()).await {
+                            if !send_sealed(&mut socket, &mut cipher, FrameKind::OpenError, id, msg.as_bytes().to_vec()).await {
                                 break;
                             }
                             continue;
@@ -219,7 +255,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     }
                     FrameKind::DnsQuery => {
                         let Ok(slot) = Arc::clone(&dns_slots).try_acquire_owned() else {
-                            if !send_frame(&mut socket, FrameKind::DnsResponse, id, vec![]).await {
+                            if !send_sealed(&mut socket, &mut cipher, FrameKind::DnsResponse, id, vec![]).await {
                                 break;
                             }
                             continue;
@@ -243,7 +279,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 if matches!(reply.kind, FrameKind::OpenError | FrameKind::Close) {
                     streams.remove(&id);
                 }
-                if !send_frame(&mut socket, reply.kind, id, reply.payload).await { break; }
+                if !send_sealed(&mut socket, &mut cipher, reply.kind, id, reply.payload).await { break; }
             }
         }
     }

@@ -5,6 +5,7 @@ use crate::autostart;
 use crate::bridge::{self, PortMap};
 use crate::capture::Capture;
 use crate::config::Config;
+use crate::health::TrafficHealth;
 use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
 use crate::tunnel::Tunnel;
@@ -65,6 +66,7 @@ pub struct App {
 struct Traffic {
     capture: Capture,
     bridge: tokio::task::JoinHandle<()>,
+    health: Arc<TrafficHealth>,
 }
 
 impl App {
@@ -307,12 +309,17 @@ impl App {
         }
         // The relay closed the link (or the network dropped): treat it as a failure
         // so the kill switch applies and the retry loop brings the tunnel back.
+        let health_failure = self
+            .traffic
+            .as_ref()
+            .and_then(|t| t.health.snapshot().failure_reason);
         if self.model.state() == ConnectionState::Connected
             && (self.tunnel.as_ref().is_none_or(|t| t.is_closed())
                 || self
                     .traffic
                     .as_ref()
                     .is_none_or(|t| t.bridge.is_finished() || t.capture.is_finished())
+                || health_failure.is_some()
                 || !self.kill_switch.verified())
         {
             self.last_attempt = Some(Instant::now());
@@ -322,7 +329,8 @@ impl App {
             if let Some(tunnel) = self.tunnel.take() {
                 tunnel.close();
             }
-            self.last_error = Some(crate::text::ERROR_LOST.to_owned());
+            self.last_error =
+                Some(health_failure.unwrap_or_else(|| crate::text::ERROR_LOST.to_owned()));
             changed = true;
         }
         if retry_due(
@@ -363,18 +371,33 @@ impl App {
         let ports = Arc::new(PortMap::new());
         let (dns_tx, dns_rx) = tokio::sync::mpsc::channel(128);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::channel(128);
+        let health = Arc::new(TrafficHealth::new());
         let capture = Capture::start(
             bridge::DEFAULT_BRIDGE_PORT,
             tunnel.local_port(),
             Arc::clone(&ports),
             dns_tx,
             inject_rx,
+            Arc::clone(&health),
         )?;
         let bridge_tunnel = Arc::clone(&tunnel);
+        let bridge_health = Arc::clone(&health);
         let bridge = self.rt().spawn(async move {
-            bridge::run(listeners, bridge_tunnel, ports, dns_rx, inject_tx).await;
+            bridge::run(
+                listeners,
+                bridge_tunnel,
+                ports,
+                dns_rx,
+                inject_tx,
+                bridge_health,
+            )
+            .await;
         });
-        self.traffic = Some(Traffic { capture, bridge });
+        self.traffic = Some(Traffic {
+            capture,
+            bridge,
+            health,
+        });
         Ok(())
     }
 
@@ -392,7 +415,9 @@ impl App {
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }
+        crate::watchdog::mark_clean_exit();
         let restored = killswitch::remove_all();
+        let _ = killswitch::set_quic_block(false);
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
