@@ -155,3 +155,40 @@ Yayın derlemesi kurulmadan, yönetici yetkisiyle ve gerçek sunucuya karşı ç
 | Menüden çıkış | Süreç, kural ve yedek kalmadı |
 
 Denenmeyenler: kurulum programının kendisi, oturum açılışında otomatik başlatma, çalışan sürümün kendini güncellemesi, uzun süreli kullanım.
+
+# Perde 0.1.10 düzeltme kaydı
+
+Sürüm: 0.1.10 (31 Aralık 2026). Yöntem kararı: ADR-0009.
+
+## 1. Engel sırasında DNS ve bazı programlar dışarı çıkabiliyordu (kritik)
+
+- **Sorun:** 0.1.9 canlı denemesinde internet kesikken DNS sorguları yanıt aldı.
+- **Kök neden:** Engel, Windows Güvenlik Duvarı'nın varsayılan çıkış ayarıydı. Kendi izin kuralı olan programlar bu ayarın dışında kalıyordu. DNS istemcisi ve bu bilgisayarda 60 kadar mağaza uygulaması bu durumdaydı.
+- **Yapılan değişiklik:** Engel, Windows Filtre Platformu'nda Perde'ye ait ayrı bir katmanda kurulur. Bu katmandaki engeli başka izin kuralı aşamaz. Sistem DNS'i de kapandığı için sunucu adresi iki güvenli DNS hizmetine aynı anda sorulur.
+- **Etkilenen dosyalar:** `wfp.rs` (yeni), `killswitch.rs`, `tunnel.rs`
+- **Test sonucu:** Engelin karar tablosu, her kuralın Windows alanları ve iki DNS hizmetinin davranışı birim testlerinde geçti. Kuralların Windows tarafından kabulü yönetici yetkisi ister; CI'da sınanır. Canlı denemede, bütün programlara izin veren bir güvenlik duvarı kuralı varken Perde çökertildi: web isteği ve iki ayrı DNS sorgusu yanıt almadı, bilgisayarın kendi içindeki bağlantılar çalıştı.
+- **Kalan riskler:** Sanal makine ve WSL trafiği ölçülmedi. Çökmeden sonra bilgisayar yeniden başlatılırsa Perde açılana kadar engel yoktur.
+
+## 2. Pencere bağlanırken donuyordu (yüksek)
+
+- **Sorun:** Bağlanma, kesme ve yeniden bağlanma sırasında pencere 4–5 saniye yanıt vermiyordu.
+- **Kök neden:** Her ayar değişikliği arayüzü bekleterek bir PowerShell betiği çalıştırıyordu.
+- **Yapılan değişiklik:** Kurallar doğrudan sistem çağrısıyla değişir, PowerShell çalışmaz. Eski sürümden kalan güvenlik duvarı ayarı varsa arka planda geri alınır. Geri alınamazsa pencerede yazar ve başarılana kadar yinelenir.
+- **Etkilenen dosyalar:** `killswitch.rs`, `policy.ps1`, `app.rs`, `lib.rs`
+- **Test sonucu:** Eski ayarın geri alınması sahte bir güvenlik duvarıyla, yineleme ayrı bir testle geçti. Canlı denemede eski sürümün engeli bilerek bırakıldı; Perde 3,9 saniyede bağlandı ve ayarı geri aldı. Pencerenin en uzun bekleyişi 272 ms oldu (0.1.9'da 4–5 saniye). Elle kesmek 0,3, yeniden bağlanmak 1,1 saniye sürdü.
+- **Kalan riskler:** 0.1.10 engel sırasında çöker ve üzerine 0.1.9 kurulursa kurallar bilgisayar yeniden başlayana kadar kalır.
+
+## 3. Programın kendi simgesi yoktu (düşük)
+
+- **Sorun:** Görev çubuğunda ve dosyada genel Windows simgesi, tepside kaba bir çizim görünüyordu.
+- **Kök neden:** Programa simge ve sürüm bilgisi hiç eklenmemişti.
+- **Yapılan değişiklik:** Perde simgesi çizildi; programa, pencereye, tepsiye ve kurulum dosyasına eklendi. Dosya özelliklerinde ad ve sürüm yazar.
+- **Etkilenen dosyalar:** `perde.ico` (yeni), `build.rs`, `tray.rs`, `ui.rs`, `perde.iss`
+- **Test sonucu:** Üretilen programın içinde simge ve sürüm bilgisi testle bulundu; Windows simgeyi dosyadan okudu.
+- **Kalan riskler:** Bilinen yok.
+
+## Yayın hattı ve açık kalanlar
+
+Canlı denemede tünel koparılınca bağlantı 9 saniyede geri geldi, bu sürede sızıntı olmadı. Büyük bir indirme sürerken bir web isteği 5,7 saniye bekledi. İkisi de `docs/HIZ-PLANI.md` kapsamındadır. Kurulum dosyasının kendisi ve oturum açılışında başlama denenmedi.
+
+Sürüm derlemesi artık Windows testleri geçmeden başlamaz. Önceden yalnız Linux kapısı şart koşuluyordu.

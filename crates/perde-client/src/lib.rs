@@ -14,6 +14,7 @@ pub mod text;
 pub mod tunnel;
 pub mod update;
 pub mod watchdog;
+pub mod wfp;
 pub mod wire;
 
 pub mod tray;
@@ -237,7 +238,7 @@ fn dns_query_packet(id: u16, name: &str, record_type: u16) -> Vec<u8> {
 /// after it stopped Perde, so an upgrade never leaves the internet blocked.
 pub fn restore_firewall() -> bool {
     crate::killswitch::set_execution_enabled(true);
-    let restored = crate::killswitch::remove_all();
+    let restored = crate::killswitch::remove_all() & crate::killswitch::clean_legacy();
     println!("perde: firewall restored={restored}");
     restored
 }

@@ -53,7 +53,7 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 - Başarım: web gezinmesinde belirgin yavaşlama olmaması; bağlantı 1 saniye içinde kurulur; çevrimdışıyken uygulama hata vermeden bekler.
 - Bütçe ve bağımlılık: yeni ücretli hizmet yok; Rust 1.100.1 + cargo; izinli crate'ler `AGENTS.md` §3'te.
 - Dil: yalnız doğru ve sade Türkçe; kullanıcı metinleri `crates/perde-client/src/text.rs` içinde.
-- Yönetici yetkisi gerekir (WinDivert sürücüsü, güvenlik duvarı kill switch'i); uygulama bunu kendisi ister.
+- Yönetici yetkisi gerekir (WinDivert sürücüsü, Windows Filtre Platformu kill switch'i); uygulama bunu kendisi ister.
 
 ## 8. Riskler ve varsayımlar
 
@@ -62,6 +62,6 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 | Cloudflare tüneli TLS 1.3'ü istemciyle doğrudan kurar | varsayım | İstemci bağlantı kuramaz; doğrudan VPS'e TLS 1.3 ile geçilir | Faz 1 saha testi |
 | WinDivert sürücüsü Windows 11 26300'te imzalı ve yüklenebilir | varsayım | Yakalama çalışmaz; WFP/TUN yedeği gerekir | Kart 1.4 testi, MSI'da çalıştırma |
 | Ev ISS'si TLS 1.3 bağlantısını engellemez ve parçalı ClientHello'yu geçirir | varsayım | Tünel kurulamaz; parçalama ayarı yumuşatılır | Kapı 1 saha testi |
-| Kill switch güvenlik duvarı kurallarıyla yönetici yetkisiyle yapılabilir | varsayım | Sızıntı olur; WinDivert ile içerik düzeyinde bloklama gerekir | Kart 1.6 testi |
+| Kill switch Windows Filtre Platformu ile yönetici yetkisiyle yapılabilir (ADR-0009) | canlı denendi | Sızıntı olur; WinDivert ile içerik düzeyinde bloklama gerekir | Kart 1.6 testi |
 | VPS'te yeni servis diğer TahtaPilot/Classroom servislerini etkilemez | varsayım | Port/servis çakışması; ayrı port ve ayrı unit kullanılır | Kart 1.8'de `systemctl status` |
 | DNS tüneli gecikmeyi artırmaz | risk | Gezinme yavaşlar; önbellek eklenir | Kapı 1'de sayfa açılış süresi |

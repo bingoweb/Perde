@@ -29,6 +29,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.22000
 WizardStyle=modern
+SetupIconFile={#SourceDir}\crates\perde-client\resources\perde.ico
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir=..\dist-installer

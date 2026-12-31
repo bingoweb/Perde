@@ -179,7 +179,7 @@ impl App {
     /// error while failed, empty otherwise.
     #[must_use]
     pub fn detail_line(&self) -> String {
-        if !self.kill_switch.verified() {
+        if !self.kill_switch.verified() || killswitch::legacy_left() {
             return crate::text::ERROR_POLICY.to_owned();
         }
         match self.model.state() {
@@ -220,6 +220,7 @@ impl App {
         let _ = autostart::reconcile(self.config.auto_start && self.config_complete());
         // Without the watchdog a crash would leave the kill switch to nobody.
         let _ = watchdog::spawn(std::process::id());
+        std::thread::spawn(killswitch::clean_legacy_until_done);
         if self.config_complete() {
             self.connect();
         } else {

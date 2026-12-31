@@ -35,15 +35,15 @@ mod platform {
         AdjustWindowRect, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
         ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, FindWindowW, GetClientRect, GetCursorPos,
-        GetMessageW, GetWindowTextW, IDC_ARROW, IDI_APPLICATION, IsIconic, IsWindowVisible,
-        LoadCursorW, LoadIconW, MB_ICONERROR, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
-        MessageBoxW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE,
-        SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-        SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE,
-        WM_CTLCOLOREDIT, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-        WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+        GetMessageW, GetWindowTextW, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
+        MB_ICONERROR, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostQuitMessage,
+        RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
+        SetWindowTextW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+        TranslateMessage, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
+        WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED,
+        WS_SYSMENU,
     };
 
     const COLOR_BG: u32 = 0x0017_1412;
@@ -983,12 +983,12 @@ mod platform {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: module,
-                hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+                hIcon: crate::tray::large_icon(),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hbrBackground: CreateSolidBrush(COLOR_BG),
                 lpszMenuName: null(),
                 lpszClassName: class_name.as_ptr(),
-                hIconSm: LoadIconW(null_mut(), IDI_APPLICATION),
+                hIconSm: crate::tray::small_icon(),
             };
             RegisterClassExW(&raw const wc);
 

@@ -43,6 +43,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] 2.2 — Settings checkboxes and status detail line
 - [x] 2.3 — Administrator elevation on manual start
 - [x] [C] 2.7 — 0.1.9: bağlantı, tepsi, kill switch ve kurulum düzeltmeleri
+- [x] [C] 2.8 — 0.1.10: Windows Filtre Platformu ile kill switch, donmayan pencere, program simgesi
 - [ ] 2.4 — Version 0.1.2 release note and docs
 
 ## User queue
@@ -59,6 +60,10 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-31 — Claude, 2.8 (0.1.10): kill switch moved from Windows Firewall defaults (PowerShell, 4–5 s on the UI thread, bypassed by every allow rule) to WFP filters in an own sublayer (`wfp.rs`, ADR-0009); `policy.ps1` now only undoes what 0.1.9 and older left, in the background, repeated until it works. Relay lookup asks two DoH services at once. Icon and version resource written by `build.rs` without a new crate. release.yml runs the Windows client tests before building.
+- Live run (elevated release build, user approved, not installed): old block left on purpose → connected in 3.9 s and restored; longest UI stall 272 ms; crash with an allow-all firewall rule present: no web, no DNS, loopback works; cut link: 0 leaks, back in ~9 s; manual disconnect 0.3 s, reconnect 1.1 s; exit leaves nothing. Direct vs tunnel first byte p50 154/285 ms; one request waited 5.7 s behind a download → `docs/HIZ-PLANI.md`. Not tried: the installer itself, logon start.
+- Independent review: fix first; all eight findings fixed or documented in ADR-0009. Gate Hepsi geçti. (121 client unit tests).
+- Self-review — usability: window stays responsive, a failed cleanup is shown; Turkish: no new product strings, release note reread; correctness: filter fields pinned by tests, Windows' acceptance checked in CI; security: forwarded traffic (WSL, virtual machines) is outside this layer and unmeasured.
 - 2026-12-31 — Claude, 2.7 continued (0.1.9, whole-project audit): root cause of "0.1.8 never connects": policy.ps1 used `::1` as a rule address, Windows Firewall rejects it, so the script aborted and `attempt_connect` returned before connecting (firewall event log: loopback rule never created, program rule re-added every few seconds). Corrects two false "done" claims: the crash watchdog (`--bekci`) and the QUIC block had no caller until now. Kill switch follows the wanted connection (ADR-0008, user decision). Also: logon task without the 72 h limit, larger stream buffers (client 1024, relay 128 frames), a full send queue waits, Turkish connection errors, tray icon after an Explorer restart, relaunch after an update, `--geri-al` and an installer that stops Perde and restores the firewall before copying.
 - Live run (elevated release build, user approved, not installed): exit IP is the relay in 6 s, UDP/TCP DNS, 50 MB down and 20 MB up complete, tray menu and second instance fine, reconnects 12 s after the link was cut, crash blocks web within 6 s, manual disconnect and exit leave no rule. Open: DNS still leaves through Windows' own allow rule while blocked. The run also found that the client was built as a console program (fixed). Started from inside a packaged app the registry backup cannot be deleted; that is the launcher's sandbox, not Perde.
 - Independent review: verdict fix first; its blocker (overlapping policy scripts lose the original setting) reproduced with a pretend firewall and fixed with a machine-wide lock; failed restore is retried, exit is clean only after a restore, new server settings no longer open the firewall in between. Details per fix: `docs/DUZELTMELER.md`.

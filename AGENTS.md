@@ -227,7 +227,7 @@ Perde, Windows 11 bilgisayardaki web ve DNS trafiğini VPS'teki kendi relay'ine 
 | D1 | Ürün tek kullanıcı ve tek makine içindir: Taylan'ın MSI Windows 11 bilgisayarı. Telefon, tahta veya başka cihaz istemcisi yoktur. | 0001 |
 | D2 | Tünelin uç noktası mevcut Hostinger VPS'teki `perde-relay` servisidir; dış katman Cloudflare tüneli üzerinden gerçek TLS 1.3'tür (`perde.taylansoylu.tech`). | 0002 |
 | D3 | Tünelden yalnız web (TCP 80/443) ve DNS (UDP/TCP 53) trafiği geçer; diğer trafik doğrudan çıkar. | 0003 |
-| D4 | Yakalama sistem genelindedir (WinDivert), açılışta otomatik başlar ve kill switch istenen bağlantı yokken trafiği keser; kullanıcı bağlantıyı kendisi kesince internet normale döner. | 0004, 0008 |
+| D4 | Yakalama sistem genelindedir (WinDivert), açılışta otomatik başlar ve kill switch istenen bağlantı yokken trafiği keser; kullanıcı bağlantıyı kendisi kesince internet normale döner. | 0004, 0008, 0009 |
 | D5 | Arayüz sistem tepsisi + sade koyu penceredir; tüm kullanıcı metinleri `crates/perde-client/src/text.rs` içinde Türkçedir. | 0005 |
 | D6 | Windows istemcisi ve VPS relay'i Rust (cargo) ile yazılır; GUI çatısı kullanılmaz, Win32 API yeterlidir. | 0001 |
 

@@ -196,9 +196,13 @@ pub fn parse_doh_answers(body: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
         .collect()
 }
 
-fn doh_query(host: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
+/// DNS-over-HTTPS services reached by address. While the kill switch blocks, the
+/// system resolver is blocked as well, so a second service stands in for the first.
+const DOH_SERVICES: [&str; 2] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
+
+fn doh_query(service: &str, host: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
     let kind = if ipv6 { "AAAA" } else { "A" };
-    let url = format!("https://1.1.1.1/dns-query?name={host}&type={kind}");
+    let url = format!("{service}?name={host}&type={kind}");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(5)))
         .build()
@@ -216,28 +220,52 @@ fn doh_query(host: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
     parse_doh_answers(&String::from_utf8_lossy(&bytes), ipv6)
 }
 
+/// Ask every DoH service at once for both address kinds and take the first useful
+/// answer, so an unreachable service costs no time.
+async fn first_answer<F>(query: F) -> Vec<std::net::IpAddr>
+where
+    F: Fn(&'static str, bool) -> Vec<std::net::IpAddr> + Clone + Send + 'static,
+{
+    let mut services = tokio::task::JoinSet::new();
+    for service in DOH_SERVICES {
+        let (v4, v6) = (query.clone(), query.clone());
+        services.spawn(async move {
+            let (v4, v6) = tokio::join!(
+                tokio::task::spawn_blocking(move || v4(service, false)),
+                tokio::task::spawn_blocking(move || v6(service, true)),
+            );
+            let mut ips = v4.unwrap_or_default();
+            ips.extend(v6.unwrap_or_default());
+            ips
+        });
+    }
+    while let Some(answer) = services.join_next().await {
+        if let Ok(ips) = answer
+            && !ips.is_empty()
+        {
+            return ips;
+        }
+    }
+    Vec::new()
+}
+
 /// Resolve the relay host without asking the local (ISP) DNS resolver: the query
-/// goes directly over TLS to Cloudflare's DoH endpoint by IP address. Falls back
-/// to the system resolver only when DoH fails completely.
+/// goes directly over TLS to DoH services by IP address. Falls back to the system
+/// resolver only when DoH fails completely.
 pub async fn resolve_relay_host(host: &str) -> Vec<std::net::IpAddr> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return vec![ip];
     }
     let lookup = host.to_owned();
-    let resolved = tokio::task::spawn_blocking(move || {
-        let mut ips = doh_query(&lookup, false);
-        ips.extend(doh_query(&lookup, true));
-        ips
-    })
-    .await
-    .unwrap_or_default();
+    let resolved = first_answer(move |service, ipv6| doh_query(service, &lookup, ipv6)).await;
     if !resolved.is_empty() {
         return resolved;
     }
-    tokio::net::lookup_host((host, 443)).await.map_or_else(
-        |_| Vec::new(),
-        |addrs| addrs.map(|addr| addr.ip()).collect(),
-    )
+    let system = tokio::net::lookup_host((host, 443));
+    match tokio::time::timeout(Duration::from_secs(5), system).await {
+        Ok(Ok(addrs)) => addrs.map(|addr| addr.ip()).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Build the TLS client configuration: TLS 1.3 only, WebPKI roots, ALPN http/1.1,
@@ -849,6 +877,22 @@ mod tests {
         assert!(rx.recv().await.is_none());
     }
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_dns_service_costs_no_time() {
+        let started = std::time::Instant::now();
+        let ips = first_answer(|service, ipv6| {
+            if service == DOH_SERVICES[0] {
+                std::thread::sleep(Duration::from_secs(1));
+                return Vec::new();
+            }
+            vec![if ipv6 { "::1" } else { "127.0.0.1" }.parse().unwrap()]
+        })
+        .await;
+        assert_eq!(ips.len(), 2);
+        assert!(started.elapsed() < Duration::from_millis(700));
+        assert!(first_answer(|_, _| Vec::new()).await.is_empty());
+    }
     use perde_core::MAX_PAYLOAD;
     use perde_core::frame::parse_open_payload;
     use std::net::SocketAddr;

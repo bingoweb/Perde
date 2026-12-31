@@ -78,6 +78,11 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
+      - name: Tests (Windows client)
+        shell: bash
+        run: |
+          unset CC CXX AR
+          cargo test --locked -p perde-client
       - name: Build perde-client
         shell: bash
         run: |
