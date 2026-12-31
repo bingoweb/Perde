@@ -16,6 +16,26 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadOnlyPaths=/etc/perde
+# The relay only needs sockets: no capabilities, devices or kernel settings, and
+# a fault in it may not use up the memory the other services of the machine need.
+CapabilityBoundingSet=
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=512M
+TasksMax=256
 
 [Install]
 WantedBy=multi-user.target

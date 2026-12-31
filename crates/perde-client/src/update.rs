@@ -1,6 +1,7 @@
 //! Signed automatic update: checks the latest GitHub Release manifest, verifies the
-//! Ed25519 signature with the embedded public key, downloads each file to
-//! %LOCALAPPDATA%\\Perde\\update with a SHA-256 check, and applies it on the next start.
+//! Ed25519 signature with the embedded public key, downloads each file to the
+//! `update` folder beside the program with a SHA-256 check, and applies it on the
+//! next start.
 
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -171,12 +172,11 @@ pub fn check_for_update(
 }
 
 /// Folder where staged update files are kept.
+/// Beside the program, so nothing without administrator rights can redirect what
+/// an elevated Perde writes.
 #[must_use]
 pub fn update_dir() -> PathBuf {
-    match std::env::var_os("LOCALAPPDATA") {
-        Some(base) if !base.is_empty() => PathBuf::from(base).join("Perde").join("update"),
-        _ => PathBuf::from(".perde-update"),
-    }
+    crate::paths::program_dir().join("update")
 }
 
 /// Download every Windows file of `manifest` into `dir`, verifying its SHA-256.

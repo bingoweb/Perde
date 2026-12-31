@@ -265,3 +265,21 @@ Sürüm: 0.1.12 (31 Aralık 2026). Yöntem kararı: ADR-0011.
 ## 0.1.12 canlı denemesi (31 Aralık 2026, yönetici yetkisiyle)
 
 Gerçek hatta, paketler WinDivert ile düşürülerek: aniden kapanan bağlantı 0,9 saniyede, ölen hat 2,2–2,3 saniyede yenilendi; 8 saniyelik internet kesintisinde hat geri geldikten 1 saniye sonra bağlandı. 0,5 ve 1 saniyelik kayıpta indirme sürdü, 1,5 ve 2,5 saniyelikte koptu. Hiçbir adımda sızıntı yok. Menüden çıkış temiz.
+
+## 0.1.13 güvenlik taraması (31 Aralık 2026)
+
+Kod, kurulum dosyası ve sunucu hizmeti baştan sona incelendi; 160 bağımlılıkta bilinen açık yok (OSV).
+
+| No | Sorun (önem) | Kök neden | Değişiklik | Doğrulama | Kalan risk |
+|---|---|---|---|---|---|
+| 1 | Yönetici yetkisi olmayan bir program yönetici olabilirdi (yüksek) | Kurulum kullanıcıya özel ya da seçilen klasöre yapılabiliyordu; oturum açma görevi o dosyayı yönetici olarak başlatıyordu | Kurulum yalnız yönetici + `Program Files`; başka yeri gösteren eski görev silinir ve kullanıcıya söylenir; kurulum görevi kurulu programa çevirir | `a_task_that_starts_a_replaceable_program_is_recognised`; yayım şartı: `kurulum-denemesi.ps1` | Eski kopya başka klasörde durur; elle açılırsa koruma güvencesi yoktur |
+| 2 | Koruma dışarıdan kapatılabilir, trafik başka sunucuya yöneltilebilirdi (yüksek) | Durum dosyaları her programın yazabildiği `ProgramData` içindeydi; sunucu adresi ve koruma anahtarı yalnız `%APPDATA%` dosyasındaydı | Durum dosyaları ve ayarların bir kopyası program klasöründe (`settings.json`, anahtarsız); bağlantı noktası üzerinden yazılmaz | `a_changed_user_file_cannot_move_or_disarm_an_installed_perde`, `settings_are_not_written_through_a_link`; canlı deneme (aşağıda) | Yönetici yetkili program korumayı kapatabilir; kullanıcının programları Perde'nin bağlanmasını ya da açılmasını engelleyebilir (pencere bunu söyler) |
+| 3 | Yönetici yetkisiyle yazılan güncelleme dosyaları yönlendirilebilirdi (orta) | Hazırlık klasörü `%LOCALAPPDATA%` içindeydi | `update.rs`: klasör programın yanında | Birim testleri | Bilinen yok |
+| 4 | Aracı konumundaki biri şifreleme anahtarını yeniden kullandırabilirdi (yüksek) | Oturum anahtarı yalnız sunucunun rastgele değerinden türetiliyordu | Sunucu istemcinin rastgele değerini anahtarlara katar (0.1.13); istemci bunu 0.1.14'te göndermeye başlar (ADR-0012) | `keys_include_the_client_nonce` | 0.1.13 ve öncesi istemciler eski biçimi kullanır |
+| 5 | Anahtarsız biri sunucunun belleğini doldurabilirdi (orta) | Kimlik doğrulanmadan 64 MiB'lık ileti kabul ediliyordu; hizmetin bellek sınırı yoktu | `server.rs` ileti sınırı; hizmet dosyasında yetki ve bellek sınırı | `an_oversized_message_is_refused_at_once`; yayım şartı: gerçek systemd denemesi | Bağlantı sayısı sınırı yok |
+| 6 | Yönetici yetkisiyle çağrılan araçların yolu kullanıcı değişkenlerine bağlıydı (orta) | PowerShell `SystemRoot`, `schtasks` yalın ad ile çağrılıyordu | `paths.rs`: yollar Windows'tan alınır | `windows_names_its_own_folders` | Bilinen yok |
+| 7 | İndirilen denetim aracı doğrulanmıyordu (düşük) | CI yalnız adresten indiriyordu | SHA-256 sabitlendi | Yayın hattı | Bilinen yok |
+
+Canlı deneme (31 Aralık 2026, yönetici yetkisiyle, taşınabilir kopya): bağlantı 1,3 saniyede kuruldu. Eski klasöre sahte durdurma işareti konup istemci öldürüldü; altı denemede sızıntı yok, web ve DNS kapalı kaldı. Elle kesme, yeniden bağlanma ve menüden çıkış temiz; oturum açma görevi ve güvenlik duvarı değişmedi.
+
+GitHub deposunda gizli anahtar taraması ve gönderim koruması açıldı (31 Aralık 2026).

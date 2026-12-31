@@ -10,8 +10,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use perde_core::crypto::SessionCipher;
-use perde_core::frame::{Frame, FrameKind, parse_open_payload};
-use perde_core::{FEATURES, PROTOCOL_VERSION, flow};
+use perde_core::frame::{Frame, FrameKind, HEADER_LEN, parse_open_payload};
+use perde_core::{FEATURES, HANDSHAKE_VERSION, MAX_PADDING, MAX_PAYLOAD, PROTOCOL_VERSION, flow};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,6 +26,10 @@ pub const DEFAULT_DNS_UPSTREAM: &str = "1.1.1.1:53";
 /// Frames kept per stream for a target that reads slower than the client sends
 /// (at most 4 MiB). A stream that falls further behind is closed.
 const STREAM_BUFFER_FRAMES: usize = 128;
+
+/// Largest message a client may send: one frame. Without a limit an unknown peer
+/// could make the relay hold 64 MiB before it has proved anything.
+const MAX_MESSAGE: usize = HEADER_LEN + MAX_PAYLOAD + MAX_PADDING;
 
 /// Transfer frames waiting for the way to the client.
 const BULK_QUEUE: usize = 4;
@@ -123,7 +127,9 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn tunnel(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 /// Plaintext frame used only during the handshake (Challenge, Auth, AuthOk, AuthFail).
@@ -199,30 +205,42 @@ async fn recv_sealed(
     }
 }
 
+/// What the keys of a session are derived from, if the answer proves the token.
+/// A client up to 0.1.12 answers with the proof alone; a newer one adds a nonce of
+/// its own, which the proof and the keys cover.
+fn proven_salt(token: &str, challenge: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
+    let (proof, own) = answer.split_at_checked(auth::NONCE_LEN)?;
+    let salt = match own.len() {
+        0 => challenge.to_vec(),
+        auth::NONCE_LEN => [challenge, own].concat(),
+        _ => return None,
+    };
+    auth::verify(token, &salt, proof).then_some(salt)
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
-    let nonce = auth::new_nonce();
-    if !send_raw(&mut socket, FrameKind::Challenge, 0, nonce.to_vec()).await {
+    let mut challenge = auth::new_nonce().to_vec();
+    challenge.push(HANDSHAKE_VERSION);
+    if !send_raw(&mut socket, FrameKind::Challenge, 0, challenge.clone()).await {
         return;
     }
     // An unauthenticated peer must answer within 10 seconds or the socket is closed.
     let auth_result = tokio::time::timeout(Duration::from_secs(10), recv_raw(&mut socket)).await;
-    let ok = match auth_result {
-        Ok(Some(Ok(frame))) => {
-            frame.kind == FrameKind::Auth
-                && frame.stream_id == 0
-                && auth::verify(&state.config.token, &nonce, &frame.payload)
+    let salt = match auth_result {
+        Ok(Some(Ok(frame))) if frame.kind == FrameKind::Auth && frame.stream_id == 0 => {
+            proven_salt(&state.config.token, &challenge, &frame.payload)
         }
-        _ => false,
+        _ => None,
     };
-    if !ok {
+    let Some(salt) = salt else {
         send_raw(&mut socket, FrameKind::AuthFail, 0, Vec::new()).await;
         let _ = socket.send(Message::Close(None)).await;
         return;
-    }
+    };
     if !send_raw(&mut socket, FrameKind::AuthOk, 0, vec![FEATURES]).await {
         return;
     }
-    let mut cipher = SessionCipher::server(&state.config.token, &nonce);
+    let mut cipher = SessionCipher::server(&state.config.token, &salt);
 
     // Only this loop writes the WebSocket. An outstanding dial reserves its id
     // but never blocks unrelated streams. Dropping the set cancels every worker.

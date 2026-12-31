@@ -164,7 +164,7 @@ async fn run(url: &str, token: &str) -> Result<(), TunnelError> {
 }
 
 pub fn speed_test() {
-    let config = crate::config::load_from(&crate::config::config_path());
+    let config = crate::config::load();
     if config.server_url.is_empty() || config.token.is_empty() {
         println!("perde --hiz: config is incomplete");
         return;

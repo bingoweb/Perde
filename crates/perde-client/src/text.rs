@@ -62,6 +62,12 @@ pub const ERROR_TOKEN_EMPTY: &str = "Tünel anahtarı boş olamaz.";
 
 pub const ERROR_SAVE: &str = "Ayarlar kaydedilemedi.";
 pub const ERROR_STARTUP: &str = "Otomatik başlatma ayarı uygulanamadı.";
+/// Shown when the program does not run from where it was installed.
+pub const ERROR_STARTUP_PORTABLE: &str = "Otomatik başlatma yalnız kurulu Perde'de açılabilir.";
+pub const ERROR_STARTUP_MOVED: &str =
+    "Perde bu klasörden kendiliğinden açılamaz. Güncel kurulum dosyasıyla Perde'yi yeniden kurun.";
+pub const ERROR_ALREADY_RUNNING: &str =
+    "Perde açılamadı: başka bir kopyası yanıt vermiyor. Bilgisayarı yeniden başlatıp deneyin.";
 pub const ERROR_POLICY: &str = "Güvenlik duvarı ayarları doğrulanamadı.";
 pub const ERROR_CAPTURE: &str = "Trafik yakalama başlatılamadı.";
 /// The local bridge port could not be opened.

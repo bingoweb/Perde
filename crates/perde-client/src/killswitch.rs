@@ -142,11 +142,10 @@ fn legacy_present() -> bool {
 }
 
 fn run_legacy_cleanup() -> std::io::Result<()> {
-    let system = std::env::var_os("SystemRoot")
-        .ok_or_else(|| std::io::Error::other("missing system root"))?;
-    let mut cmd = std::process::Command::new(
-        std::path::PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    );
+    // Neither the program nor its modules come from a path a user's variables name.
+    let home = crate::paths::system_dir().join(r"WindowsPowerShell\v1.0");
+    let mut cmd = std::process::Command::new(home.join("powershell.exe"));
+    cmd.env("PSModulePath", home.join("Modules"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

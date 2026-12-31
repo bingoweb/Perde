@@ -13,7 +13,7 @@ fn attach_console() {
     }
 }
 
-const OPTIONS: &str = "--surum --tani --dns-test --hiz --yuk --duman --geri-al --kaldir";
+const OPTIONS: &str = "--surum --tani --dns-test --hiz --yuk --duman --geri-al --kaldir --gorev";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -37,6 +37,9 @@ fn main() {
     if args.iter().any(|arg| arg == "--kaldir") {
         perde_client::uninstall_cleanup();
         return;
+    }
+    if args.iter().any(|arg| arg == "--gorev") {
+        std::process::exit(i32::from(!perde_client::renew_startup_task()));
     }
     if args.iter().any(|arg| arg == "--dns-test") {
         attach_console();

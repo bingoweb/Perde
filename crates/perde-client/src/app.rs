@@ -214,6 +214,9 @@ impl App {
         if !self.kill_switch.verified() || killswitch::legacy_left() {
             return crate::text::ERROR_POLICY.to_owned();
         }
+        if !self.config.server_url.is_empty() && self.config.token.is_empty() {
+            return crate::text::ERROR_CONFIG.to_owned();
+        }
         match self.model.state() {
             ConnectionState::Connected => {
                 let Some(tunnel) = &self.tunnel else {
@@ -242,6 +245,12 @@ impl App {
         self.runtime.as_ref().expect("tokio runtime")
     }
 
+    /// A logon task follows the setting and a set-up server, not the token: losing
+    /// the token file must not stop Perde from starting with Windows.
+    fn wants_autostart(&self) -> bool {
+        self.config.auto_start && !self.config.server_url.is_empty()
+    }
+
     fn config_complete(&self) -> bool {
         !self.config.server_url.is_empty() && !self.config.token.is_empty()
     }
@@ -249,7 +258,7 @@ impl App {
     /// Startup hook: install the logon task when the config is complete, connect,
     /// and block outbound traffic until the tunnel is up.
     pub fn start(&mut self) {
-        let _ = autostart::reconcile(self.config.auto_start && self.config_complete());
+        let _ = autostart::reconcile(self.wants_autostart());
         // Without the watchdog a crash would leave the kill switch to nobody.
         let _ = watchdog::spawn(std::process::id());
         std::thread::spawn(killswitch::clean_legacy_until_done);
@@ -727,6 +736,18 @@ mod tests {
         let mut app = App::new(Config::default());
         app.disconnect();
         assert_eq!(app.state(), ConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn a_lost_token_is_said_and_keeps_the_logon_task() {
+        // The protected settings still name the server when config.json is gone.
+        let app = App::new(Config {
+            token: String::new(),
+            ..complete_config()
+        });
+        assert!(app.wants_autostart());
+        assert_eq!(app.detail_line(), crate::text::ERROR_CONFIG);
+        assert!(!App::new(Config::default()).wants_autostart());
     }
 
     #[test]

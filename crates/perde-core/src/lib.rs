@@ -8,7 +8,11 @@ pub mod frame;
 pub const APP_NAME: &str = "Perde";
 
 /// Version of the tunnel protocol between client and relay.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
+
+/// Last byte of the Challenge: the relay takes a nonce of the client into the
+/// proof and the keys, so a replayed Challenge cannot repeat a key.
+pub const HANDSHAKE_VERSION: u8 = 2;
 
 /// First payload byte of AuthOk: the relay accepts Data before it has sent OpenOk
 /// and understands Report frames. Older relays send an empty payload, older clients
@@ -32,7 +36,7 @@ mod tests {
     #[test]
     fn constants_are_stable() {
         assert_eq!(APP_NAME, "Perde");
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
         assert!(DEFAULT_SERVER_URL.starts_with("wss://"));
         let payload = MAX_PAYLOAD;
         assert!(payload >= 32_768);

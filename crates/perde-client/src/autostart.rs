@@ -58,10 +58,57 @@ pub fn task_xml(exe: &std::path::Path, user: &str) -> String {
     )
 }
 
-/// True when the registered task (as `schtasks /XML` prints it) needs no update.
+/// True when the registered task (as `schtasks /XML` prints it) needs no update:
+/// no time limit, and it starts this very program.
 #[must_use]
-pub fn is_current(registered: &str) -> bool {
+pub fn is_current(registered: &str, exe: &std::path::Path) -> bool {
+    let command = format!(
+        "<Command>{}</Command>",
+        xml_escape(&exe.display().to_string())
+    );
     registered.contains(NO_TIME_LIMIT)
+        && registered.to_lowercase().contains(&command.to_lowercase())
+}
+
+/// The task starts with administrator rights without asking, so it may only point
+/// at a program that nobody without those rights can replace.
+#[must_use]
+pub fn may_start(exe: &std::path::Path) -> bool {
+    crate::paths::program_files().is_some_and(|folder| crate::paths::lies_under(exe, &folder))
+}
+
+/// True when the registered task (as `schtasks /XML` prints it) starts a program
+/// that only administrators can replace.
+#[must_use]
+pub fn starts_installed(registered: &str) -> bool {
+    let command = registered
+        .split_once("<Command>")
+        .and_then(|(_, rest)| rest.split_once("</Command>"))
+        .map(|(command, _)| {
+            command
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&")
+        });
+    command.is_some_and(|command| may_start(std::path::Path::new(command.trim().trim_matches('"'))))
+}
+
+/// Remove a task that starts a program the user's own programs could replace, as
+/// versions up to 0.1.12 registered for a copy outside Program Files. True when
+/// one was removed.
+pub fn drop_unsafe_task() -> bool {
+    registered().is_some_and(|task| !starts_installed(&task)) && remove().is_ok()
+}
+
+/// Point an existing task at this program, as Setup does after installing;
+/// without a task nothing happens.
+pub fn renew() -> Result<(), String> {
+    if registered().is_none() {
+        return Ok(());
+    }
+    install(&std::env::current_exe().map_err(|e| e.to_string())?)
 }
 
 /// Arguments that register the task from a definition file.
@@ -101,7 +148,7 @@ fn run_hidden(executable: &str, args: &[String]) -> Result<Option<String>, Strin
     if !enabled() {
         return Err("execution disabled".to_owned());
     }
-    let mut command = std::process::Command::new(executable);
+    let mut command = std::process::Command::new(crate::paths::system_dir().join(executable));
     command.args(args).stdin(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -120,6 +167,9 @@ fn run_hidden(executable: &str, args: &[String]) -> Result<Option<String>, Strin
 pub fn install(exe: &std::path::Path) -> Result<(), String> {
     if !enabled() {
         return Err("execution disabled".to_owned());
+    }
+    if !may_start(exe) {
+        return Err("the logon task needs the installed program".to_owned());
     }
     let variable = |name| std::env::var(name).map_err(|err| format!("{name}: {err}"));
     let user = format!("{}\\{}", variable("USERDOMAIN")?, variable("USERNAME")?);
@@ -144,9 +194,15 @@ pub fn reconcile(wanted: bool) -> Result<(), String> {
     if !enabled() {
         return Ok(());
     }
+    drop_unsafe_task();
     let registered = registered();
-    if wanted && !registered.as_deref().is_some_and(is_current) {
-        install(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if wanted
+        && !registered
+            .as_deref()
+            .is_some_and(|task| is_current(task, &exe))
+    {
+        install(&exe)?;
     } else if !wanted && registered.is_some() {
         remove()?;
     }
@@ -194,14 +250,45 @@ mod tests {
         ] {
             assert!(xml.contains(part), "{part}");
         }
-        assert!(is_current(&xml));
+        let exe = Path::new("C:\\Program Files\\A & B\\perde-client.exe");
+        assert!(is_current(&xml, exe));
+        assert!(!is_current(
+            &xml,
+            Path::new("C:\\Downloads\\perde-client.exe")
+        ));
     }
 
     #[test]
     fn a_task_with_the_default_limit_is_renewed() {
-        assert!(!is_current(
-            "<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>"
-        ));
+        let exe = Path::new("C:\\x\\perde-client.exe");
+        let old = "<ExecutionTimeLimit>PT72H</ExecutionTimeLimit><Command>C:\\x\\perde-client.exe</Command>";
+        assert!(!is_current(old, exe));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_an_installed_program_may_start_at_logon() {
+        let installed = crate::paths::program_files()
+            .unwrap()
+            .join("Perde\\perde-client.exe");
+        assert!(may_start(&installed));
+        assert!(!may_start(&std::env::temp_dir().join("perde-client.exe")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_task_that_starts_a_replaceable_program_is_recognised() {
+        let installed = crate::paths::program_files()
+            .unwrap()
+            .join("Perde")
+            .join("perde-client.exe");
+        assert!(starts_installed(&task_xml(&installed, "pc\\a")));
+        // What versions up to 0.1.12 registered for a copy installed elsewhere.
+        assert!(!starts_installed(&task_xml(
+            Path::new("D:\\R&D\\perde-client.exe"),
+            "pc\\a"
+        )));
+        assert!(!starts_installed("<Task/>"));
     }
 
     #[test]

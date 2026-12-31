@@ -5,7 +5,7 @@
 mod platform {
 
     use crate::app::App;
-    use crate::config::{Config, config_path, load_from, save_to, validate};
+    use crate::config::{self, Config, validate};
     use crate::model::ConnectionState;
     use crate::text;
     use crate::tray::{TIMER_POLL, TRAY_CALLBACK, Tray};
@@ -13,7 +13,6 @@ mod platform {
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::path::PathBuf;
     use std::ptr::{null, null_mut};
     use std::sync::LazyLock;
     use windows_sys::Win32::Foundation::{
@@ -155,7 +154,6 @@ mod platform {
         error: Option<&'static str>,
         edit_url: HWND,
         edit_token: HWND,
-        config_path: PathBuf,
         tray: Option<Tray>,
         hwnd: HWND,
         tooltip: &'static str,
@@ -600,12 +598,19 @@ mod platform {
                 };
                 let previous = ui.app.config();
                 let was_enabled = previous.auto_start && !previous.server_url.is_empty();
+                if config.auto_start
+                    && !std::env::current_exe().is_ok_and(|exe| crate::autostart::may_start(&exe))
+                {
+                    ui.error = Some(text::ERROR_STARTUP_PORTABLE);
+                    invalidate(ui.hwnd);
+                    return;
+                }
                 if crate::autostart::reconcile(config.auto_start).is_err() {
                     ui.error = Some(text::ERROR_STARTUP);
                     invalidate(ui.hwnd);
                     return;
                 }
-                if save_to(&ui.config_path, &config).is_err() {
+                if config::save(&config).is_err() {
                     ui.error = Some(if crate::autostart::reconcile(was_enabled).is_ok() {
                         text::ERROR_SAVE
                     } else {
@@ -927,7 +932,7 @@ mod platform {
                 let handle = CreateMutexW(null(), 0, name.as_ptr());
                 let exists = GetLastError() == ERROR_ALREADY_EXISTS;
                 if handle.is_null() {
-                    return None;
+                    break;
                 }
                 let instance = Instance(handle);
                 if !exists {
@@ -942,6 +947,8 @@ mod platform {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        // Any program of the user can hold this name: never close without a word.
+        show_error(text::ERROR_ALREADY_RUNNING);
         None
     }
 
@@ -967,8 +974,7 @@ mod platform {
                 Err(_) => show_error(text::ERROR_UPDATE),
             }
         }
-        let path = config_path();
-        let config = load_from(&path);
+        let config = config::load();
         let config_default_kill = config.kill_switch;
         let config_default_auto = config.auto_start;
         let app = App::new(config);
@@ -1038,7 +1044,6 @@ mod platform {
                     error: None,
                     edit_url,
                     edit_token,
-                    config_path: path,
                     tray,
                     hwnd,
                     tooltip,
@@ -1050,6 +1055,9 @@ mod platform {
             crate::autostart::set_execution_enabled(true);
             crate::killswitch::set_execution_enabled(true);
             crate::watchdog::set_execution_enabled(true);
+            // A copy outside Program Files can no longer start by itself: say so once.
+            let autostart_lost = crate::autostart::drop_unsafe_task()
+                && !std::env::current_exe().is_ok_and(|exe| crate::autostart::may_start(&exe));
             with_ui(|ui| {
                 ui.app.start();
                 refresh_tray(ui);
@@ -1059,6 +1067,9 @@ mod platform {
             SetTimer(hwnd, TIMER_POLL, 100, None);
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
+            if autostart_lost {
+                show_error(text::ERROR_STARTUP_MOVED);
+            }
 
             let mut msg: MSG = zeroed();
             while GetMessageW(&raw mut msg, null_mut(), 0, 0) > 0 {

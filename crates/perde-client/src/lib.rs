@@ -10,6 +10,7 @@ pub mod elevation;
 pub mod health;
 pub mod killswitch;
 pub mod model;
+pub mod paths;
 pub mod speed;
 pub mod standby;
 pub mod text;
@@ -81,11 +82,27 @@ pub fn run() {
     ui::run();
 }
 
+/// The saved configuration, or the file a command names.
+fn config_for(path: Option<&str>) -> crate::config::Config {
+    match path {
+        Some(path) => crate::config::load_from(std::path::Path::new(path)),
+        None => crate::config::load(),
+    }
+}
+
+/// Setup's step (`--gorev`): a logon task that an older copy registered must start
+/// the installed program instead.
+#[must_use]
+pub fn renew_startup_task() -> bool {
+    autostart::set_execution_enabled(true);
+    autostart::renew().is_ok()
+}
+
 /// Diagnostic command (`--tani`): connect with the saved configuration once and print
 /// the endpoint, negotiated TLS version and cipher, frame counters and padding ratio.
 /// Contains no packet content and no token.
 pub fn diagnose() {
-    let config = crate::config::load_from(&crate::config::config_path());
+    let config = crate::config::load();
     if config.server_url.is_empty() || config.token.is_empty() {
         println!("perde --tani: config is incomplete (server_url/token)");
         return;
@@ -115,11 +132,7 @@ pub fn diagnose() {
 /// and print the tunnel counters. Used for the Gate 1 field verification; prints the
 /// diagnostics line every 5 seconds and exits on its own.
 pub fn smoke(seconds: u64, config_override: Option<&str>) {
-    let config_path = match config_override {
-        Some(path) => std::path::PathBuf::from(path),
-        None => crate::config::config_path(),
-    };
-    let config = crate::config::load_from(&config_path);
+    let config = config_for(config_override);
     if config.server_url.is_empty() || config.token.is_empty() {
         println!("perde --duman: config is incomplete");
         return;
@@ -268,11 +281,7 @@ pub fn uninstall_cleanup() {
 /// DNS diagnostic (`--dns-test`): verifies a small UDP-tunnelled answer and a
 /// TCP DNS answer that needs the stream path, both through the tunnel.
 pub fn dns_test(config_override: Option<&str>) {
-    let config_path = match config_override {
-        Some(path) => std::path::PathBuf::from(path),
-        None => crate::config::config_path(),
-    };
-    let config = crate::config::load_from(&config_path);
+    let config = config_for(config_override);
     if config.server_url.is_empty() || config.token.is_empty() {
         println!("perde --dns-test: config is incomplete");
         return;
@@ -361,7 +370,7 @@ fn percentile(sorted: &[u64], p: f64) -> u64 {
 /// Load test (`--yuk <seconds>`): concurrent web downloads and DNS lookups through
 /// the tunnel; reports failures, latency (p50/p95), memory and CPU time.
 pub fn load_test(seconds: u64) {
-    let config = crate::config::load_from(&crate::config::config_path());
+    let config = crate::config::load();
     if config.server_url.is_empty() || config.token.is_empty() {
         println!("perde --yuk: config is incomplete");
         return;

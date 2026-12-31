@@ -88,7 +88,7 @@ async fn authenticated(addr: SocketAddr, token: &str) -> Client {
     let challenge = recv(&mut ws).await;
     assert_eq!(challenge.kind, FrameKind::Challenge);
     assert_eq!(challenge.stream_id, 0);
-    assert_eq!(challenge.payload.len(), auth::NONCE_LEN);
+    assert_eq!(challenge.payload.len(), auth::NONCE_LEN + 1);
     let proof = auth::proof(token, &challenge.payload);
     send(&mut ws, &Frame::new(FrameKind::Auth, 0, proof)).await;
     let ok = recv(&mut ws).await;
@@ -205,7 +205,7 @@ async fn healthz_returns_version_and_protocol() {
         response.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))),
         "{response}"
     );
-    assert!(response.contains("\"protocol\":1"), "{response}");
+    assert!(response.contains("\"protocol\":2"), "{response}");
 }
 
 #[tokio::test]
@@ -463,5 +463,103 @@ async fn tcp_dns_reuses_configured_resolver_for_sequential_queries() {
             result.extend(reply.payload);
         }
         assert_eq!(result, query);
+    }
+}
+
+/// A client that adds its own random bytes: they enter the proof and the keys.
+#[tokio::test]
+async fn keys_include_the_client_nonce() {
+    let port = echo_server().await;
+    let relay = start_relay("tok", vec![port], true, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = connect(relay).await;
+    let challenge = recv(&mut ws).await;
+    assert_eq!(challenge.payload.len(), auth::NONCE_LEN + 1);
+    assert_eq!(
+        challenge.payload[auth::NONCE_LEN],
+        perde_core::HANDSHAKE_VERSION
+    );
+    let own = [9u8; auth::NONCE_LEN];
+    let salt = [challenge.payload.as_slice(), &own].concat();
+    let payload = [auth::proof("tok", &salt).as_slice(), &own].concat();
+    send(&mut ws, &Frame::new(FrameKind::Auth, 0, payload)).await;
+    assert_eq!(recv(&mut ws).await.kind, FrameKind::AuthOk);
+    let cipher = perde_core::crypto::SessionCipher::client("tok", &salt);
+    let mut client = Client { ws, cipher };
+    let open = Frame::new(FrameKind::Open, 1, open_payload("127.0.0.1", port));
+    client.send(&open).await;
+    assert_eq!(client.recv().await.kind, FrameKind::OpenOk);
+}
+
+#[tokio::test]
+async fn a_client_nonce_the_proof_does_not_cover_is_refused() {
+    let relay = start_relay("tok", vec![80], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = connect(relay).await;
+    let challenge = recv(&mut ws).await;
+    let own = [9u8; auth::NONCE_LEN];
+    let payload = [auth::proof("tok", &challenge.payload).as_slice(), &own].concat();
+    send(&mut ws, &Frame::new(FrameKind::Auth, 0, payload)).await;
+    assert_eq!(recv(&mut ws).await.kind, FrameKind::AuthFail);
+}
+
+/// Nobody may make the relay hold more than one frame's worth of bytes: the
+/// announced length alone ends the connection, long before the data arrives.
+#[tokio::test]
+async fn an_oversized_message_is_refused_at_once() {
+    let relay = start_relay("tok", vec![80], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = connect(relay).await;
+    recv(&mut ws).await;
+    // A masked binary message that announces 32 MiB and then sends almost nothing.
+    let mut start = vec![0x82, 0x80 | 127];
+    start.extend_from_slice(&(32u64 << 20).to_be_bytes());
+    start.extend_from_slice(&[0; 4]);
+    start.extend_from_slice(&[0; 64]);
+    ws.get_mut().write_all(&start).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(message)) = ws.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the relay still waits for the rest");
+}
+
+/// Run by the release pipeline against the service installed from deploy/: the
+/// restrictions of the unit must still allow name lookups and connections.
+#[tokio::test]
+#[ignore = "needs the installed relay service"]
+async fn installed_service_carries_a_page_and_a_name() {
+    let token = std::env::var("PERDE_SMOKE_TOKEN").expect("PERDE_SMOKE_TOKEN");
+    let relay: SocketAddr = "127.0.0.1:18100".parse().unwrap();
+    for _ in 0..50 {
+        if TcpStream::connect(relay).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut client = authenticated(relay, token.trim()).await;
+    let open = Frame::new(FrameKind::Open, 1, open_payload("example.com", 80));
+    client.send(&open).await;
+    assert_eq!(client.recv().await.kind, FrameKind::OpenOk);
+    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+    client
+        .send(&Frame::new(FrameKind::Data, 1, request.to_vec()))
+        .await;
+    let page = client.recv().await;
+    assert_eq!(page.kind, FrameKind::Data);
+    assert!(page.payload.starts_with(b"HTTP/1.1 "));
+    // One A question for example.com.
+    let query =
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    client
+        .send(&Frame::new(FrameKind::DnsQuery, 2, query.to_vec()))
+        .await;
+    loop {
+        let answer = client.recv().await;
+        if answer.kind == FrameKind::DnsResponse {
+            assert!(answer.payload.len() > query.len(), "no answer");
+            break;
+        }
     }
 }

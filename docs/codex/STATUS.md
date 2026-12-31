@@ -46,7 +46,9 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.8 — 0.1.10: Windows Filtre Platformu ile kill switch, donmayan pencere, program simgesi
 - [x] [C] 2.9 — 0.1.11: akış denetimi, erken veri, kalıcı DNS önbelleği, `--hiz` ölçümü
 - [x] [C] 2.10 — 0.1.12: sessiz hatta yedek bağlantı, hemen yeniden deneme
-- [ ] 2.4 — Version 0.1.2 release note and docs
+- [-] 2.4 — Version 0.1.2 release note and docs (superseded: every release since has its own note)
+- [~] [C] 2.11 — 0.1.13: güvenlik taramasında bulunan açıklar; CI pending
+- [ ] [C] 2.12 — 0.1.14: yeni el sıkışmanın istemci yanı
 
 ## User queue
 
@@ -62,6 +64,8 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-31 — Claude, 2.11 (0.1.13): admin-only Program Files install, unsafe logon task removed, state/update/settings copy in the program folder, relay accepts the client nonce and caps messages, systemd sandbox, deploy before publish with service and installer checks (ADR-0012). Gate `Hepsi geçti.`, Linux clippy clean; independent review twice, findings fixed.
+  Live (user approved, elevated, portable copy against the 0.1.12 relay): up in 1.3 s, planted stop.flag + kill: 0/6 leaks, manual off/on and exit clean, task and firewall unchanged. Not tried here: a real Setup run (the pipeline does it).
 - 2026-12-31 — Claude, 2.10 released: 0.1.12 (5766da9, release run green, asset digests match, healthz 0.1.12). `--hiz` after release: connect 434 ms, again ~307 ms; web 71 ms idle, 246/233 ms under download/upload. Perde-canli removed; the PC still runs the installed older version.
 - 2026-12-31 — Claude, 2.10 live (user approved the elevated run): abrupt close back in 0.9 s, dead line (WinDivert drop) 2.2–2.3 s, back 1.0 s after an 8 s outage, 0.5/1 s loss keeps a download, 1.5/2.5 s cuts it, no leak in any step, menu exit clean, UI stall ≤ 62 ms. Found and fixed: the capture stopped before the bridge connections closed, so a waiting download hung 60 s (also in ≤ 0.1.11); now ~2 s (`stopping_the_bridge_closes_waiting_applications`). Not tried: installer, sleep, Wi-Fi change.
 - 2026-12-31 — Claude, 2.10 (0.1.12, not released yet): a lost connection is back within 3 s (ADR-0011). Silence is probed after 0.6 s, a second connection races the old one after 0.9 s more (`standby.rs`), retries wait 0/1/2 s, the relay address is remembered. Simulated line: dead connection replaced after 1.7 s, back 1.5 s after a 6 s outage. The ClientHello gap was 15 ms instead of 1 ms on Windows: live connect 949 → 428 ms, again ~320 ms.

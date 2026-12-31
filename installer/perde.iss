@@ -20,11 +20,14 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher=Taylan Soylu
 AppPublisherURL=https://github.com/bingoweb/Perde
 AppSupportURL=https://github.com/bingoweb/Perde
+; One fixed place under Program Files: the logon task starts this program with
+; administrator rights, so nothing without those rights may be able to replace it.
 DefaultDirName={autopf}\Perde
+DisableDirPage=yes
+UsePreviousAppDir=no
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.22000
@@ -62,6 +65,8 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\perde-client.exe"; WorkingDi
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\perde-client.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
+; An older version may have registered the logon task for a copy installed elsewhere.
+Filename: "{app}\perde-client.exe"; Parameters: "--gorev"; Flags: runhidden waituntilterminated
 Filename: "{app}\perde-client.exe"; Description: "Perde'yi şimdi başlat"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -75,17 +80,40 @@ Type: filesandordirs; Name: "{commonappdata}\Perde"
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+// Any user may create folders in ProgramData: a link planted there is not followed.
+function IsLink(Path: String): Boolean;
+var
+  Find: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Find) then
+  try
+    Result := Find.Attributes and $400 <> 0;
+  finally
+    FindClose(Find);
+  end;
+end;
+
 // Stop a running Perde and its watchdog. The marker tells the watchdog that this
 // is not a crash; the next start of Perde removes it. User configuration in
 // %APPDATA%\Perde stays untouched.
+procedure MarkStopped(StateDir: String);
+begin
+  if IsLink(StateDir) then
+    Exit;
+  ForceDirectories(StateDir);
+  // Deleted first: a link planted under this name must not be written through.
+  DeleteFile(StateDir + '\stop.flag');
+  SaveStringToFile(StateDir + '\stop.flag', 'setup', False);
+end;
+
 procedure StopPerde();
 var
   ResultCode: Integer;
-  StateDir: String;
 begin
-  StateDir := ExpandConstant('{commonappdata}\Perde');
-  ForceDirectories(StateDir);
-  SaveStringToFile(StateDir + '\stop.flag', 'setup', False);
+  // Versions up to 0.1.12 look in ProgramData, later ones beside the program.
+  MarkStopped(ExpandConstant('{commonappdata}\Perde'));
+  MarkStopped(ExpandConstant('{app}\state'));
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM perde-client.exe /F /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 

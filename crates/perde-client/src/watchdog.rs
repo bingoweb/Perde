@@ -22,13 +22,12 @@ pub fn set_execution_enabled(enabled: bool) {
 /// Command-line flag that puts the executable into watchdog mode.
 pub const WATCHDOG_FLAG: &str = "--bekci";
 
-/// Folder for the watchdog's state files.
+/// Folder for the watchdog's state files: beside the program. Any program may
+/// create files under %ProgramData%, and one with the right name switched the
+/// crash protection off; only administrators write into the installed program.
 #[must_use]
 pub fn state_dir() -> PathBuf {
-    match std::env::var_os("ProgramData") {
-        Some(base) if !base.is_empty() => PathBuf::from(base).join("Perde"),
-        _ => std::env::temp_dir().join("Perde"),
-    }
+    crate::paths::program_dir().join("state")
 }
 
 /// Marker written by a clean shutdown of the client `pid`.
