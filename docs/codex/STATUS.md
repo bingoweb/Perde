@@ -64,6 +64,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-01 — Claude, 2.12: 0.1.14 installed on the user's PC with Setup (upgrade from 0.1.8, user approved): file matches the release, connected in 2.6 s, settings copy without the token, watchdog running, logon task renewed. Seen: the window's frame counter is not repainted while it stays open.
 - 2027-01-01 — Claude, 2.12 released: 0.1.14 (b879f4a; ci, modern, release green; installer test 17/17; healthz 0.1.14, protocol 2; seven assets). Perde-canli removed. The PC still runs the installed 0.1.8; the user has not been asked to install yet.
 - 2027-01-01 — Claude, 2.11 released: 0.1.13 (308cc05; ci, modern, release green; installer test 17/17 and relay service smoke ran; healthz 0.1.13, protocol 2). 2.12: client nonce on, live against that relay (elevated): up 1.1 s, 0/6 leaks, clean exit.
 - 2026-12-31 — Claude, 2.11 (0.1.13): admin-only Program Files install, unsafe logon task removed, state/update/settings copy in the program folder, relay accepts the client nonce and caps messages, systemd sandbox, deploy before publish with service and installer checks (ADR-0012). Gate `Hepsi geçti.`, Linux clippy clean; independent review twice, findings fixed.
