@@ -23,6 +23,10 @@ use tokio::sync::mpsc;
 /// Upstream DNS default used when the environment does not name one.
 pub const DEFAULT_DNS_UPSTREAM: &str = "1.1.1.1:53";
 
+/// Frames kept per stream for a target that reads slower than the client sends
+/// (at most 4 MiB). A stream that falls further behind is closed.
+const STREAM_BUFFER_FRAMES: usize = 128;
+
 /// Environment variable that allows private targets (tests only).
 pub const ALLOW_PRIVATE_ENV: &str = "PERDE_ALLOW_PRIVATE_TARGETS";
 
@@ -236,7 +240,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             }
                             continue;
                         }
-                        let (tx, rx) = mpsc::channel(32);
+                        let (tx, rx) = mpsc::channel(STREAM_BUFFER_FRAMES);
                         streams.insert(id, Some(tx));
                         workers.spawn(run_stream(frame, state.clone(), rx, out.clone()));
                     }

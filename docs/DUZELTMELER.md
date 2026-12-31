@@ -46,3 +46,112 @@
 | P1 | Başlangıçta DNS boşluğu | Relay adı ilk bağlantıda DoH (1.1.1.1, IP ile TLS) üzerinden çözülür; bağlantı çözülen IP'ye kurulur. DoH başarısız olursa sistem çözümleyicisine düşülür. |
 | P1 | Gizlilik tanımı net değil | Uçtan uca şifreleme eklendi (`perde-core/src/crypto.rs`: HKDF-SHA256 + ChaCha20-Poly1305, yön başına sayaç, başlık AAD). Cloudflare ve ağ yolu yalnız şifreli metin, boy ve zamanı görür; ISS yalnızca TLS 1.3 bağlantısını ve paket boyu/zamanını görür. ADR-0007 ve PRODUCT'ta belgelendi. |
 | P1 | Yük sınırları ölçülmemiş | `--yuk <saniye>` komutu 4 eşzamanlı indirme + 4 DNS döngüsü çalıştırır; başarısızlık, p50/p95, RSS ve CPU süresini yazar. Sonuçlar STATUS günlüğündedir. |
+
+# Perde 0.1.9 düzeltme kaydı
+
+Sürüm: 0.1.9 (31 Aralık 2026). Aşağıdaki "Test sonucu" satırları yapılan denemeyi olduğu gibi yazar. Canlı deneme aynı gün gerçek bağlantıyla yapıldı, ölçümleri bölümün sonundadır.
+
+## 1. Bağlantı hiç kurulamıyordu (kritik)
+
+- **Sorun:** 0.1.8 kill switch açıkken hiçbir zaman bağlanamadı.
+- **Kök neden:** `policy.ps1` geri döngü kuralına `::1` adresini yazıyordu. Windows Güvenlik Duvarı bu adresi kural adresi olarak kabul etmez. Betik ikinci kuralda duruyor, politika doğrulanamıyor ve `app.rs` bağlantıyı denemeden bırakıyordu. Güvenlik duvarı olay günlüğünde program kuralının birkaç saniyede bir silinip eklendiği, geri döngü kuralının ise hiç oluşmadığı görülür.
+- **Yapılan değişiklik:** `::1` kaldırıldı. Betiğin hata nedeni `C:\ProgramData\Perde\policy-error.txt` dosyasına yazılır.
+- **Etkilenen dosyalar:** `policy.ps1`, `killswitch.rs`
+- **Test sonucu:** `windows_firewall_accepts_every_policy_address` adresleri Windows'un kendi güvenlik duvarı nesnesine sorar. Eski adresle kaldı, yenisiyle geçti. Önceki test `::1` adresinin varlığını şart koşuyordu, yani hatayı koruyordu.
+- **Kalan riskler:** Ekranda görülen "Trafik yakalama başlatılamadı." satırının bu nedenden geldiği kanıtlanmadı; o satırı ikinci bir Perde kopyasının tuttuğu yerel bağlantı noktası da üretebilir (madde 3).
+
+## 2. Tepsi menüsünde kapanma (kritik)
+
+- **Sorun:** Simgeye sağ tıklayınca `RefCell already borrowed` hatasıyla uygulama kapanıyordu.
+- **Kök neden:** `TrackPopupMenu` kendi ileti döngüsünü çalıştırır. Arayüz nesnesi ödünç alınmışken zamanlayıcı iletisi aynı nesneyi yeniden istiyordu.
+- **Yapılan değişiklik:** Menü, gösterme, gizleme ve kapatma çağrıları arayüz ödünç alınmadan yapılır. Kaynaklar ileti döngüsünden sonra bir kez bırakılır.
+- **Etkilenen dosyalar:** `ui.rs`
+- **Test sonucu:** İç içe ileti testi geçti.
+- **Kalan riskler:** Bilinen yok; canlı denemede menü açıkken uygulama yanıt vermeyi sürdürdü.
+
+## 3. Yerel bağlantı noktası dolu olunca başlatılamama (yüksek)
+
+- **Sorun:** 18080 doluysa veya Perde ikinci kez açılırsa yakalama başlamıyordu.
+- **Kök neden:** Bağlantı noktası sabitti, tek kopya denetimi yoktu, ekrana neden yazılmıyordu.
+- **Yapılan değişiklik:** Boş bağlantı noktasına geçiş, tek kopya denetimi, Windows hata kodu.
+- **Etkilenen dosyalar:** `bridge.rs`, `capture.rs`, `app.rs`, `ui.rs`
+- **Test sonucu:** Dolu bağlantı noktası ve süzgeç testleri geçti.
+- **Kalan riskler:** Bilinen yok.
+
+## 4. Çökme koruması ve HTTP/3 engeli hiç çalışmıyordu (yüksek)
+
+- **Sorun:** Bu dosyanın 0.1.5 bölümü iki korumayı da tamamlanmış gösteriyordu.
+- **Kök neden:** `watchdog::spawn` ve `set_quic_block(true)` hiçbir yerden çağrılmıyordu.
+- **Yapılan değişiklik:** Gözcü uygulamayla birlikte başlar. HTTP/3 kuralı güvenlik duvarı politikasının parçasıdır.
+- **Etkilenen dosyalar:** `watchdog.rs`, `app.rs`, `killswitch.rs`, `policy.ps1`
+- **Test sonucu:** Karar tablosu ve gözcünün gerçekten başlatıldığını denetleyen test geçti.
+- **Kalan riskler:** Gözcü de öldürülürse koruma uygulanamaz. Varsayılan engel, bilgisayarda zaten bulunan açık izin kurallarını durdurmaz; bu kurallara uyan trafik engel sırasında da çıkabilir. Canlı denemede engel varken web kesildi, DNS sorguları ise yanıt aldı.
+
+## 5. Elle kesince internetin kapalı kalması (yüksek)
+
+- **Sorun:** Madde 1 düzelince "Bağlantıyı kes" düğmesi bütün interneti kapatacaktı.
+- **Kök neden:** Kural, isteyerek kesmeyi kopmadan ayırmıyordu.
+- **Yapılan değişiklik:** ADR-0008. Düğme bağlantı istendiği sürece "Bağlantıyı kes" yazar.
+- **Etkilenen dosyalar:** `killswitch.rs`, `app.rs`, `model.rs`, `ui.rs`
+- **Test sonucu:** Karar tablosu ve düğme testleri geçti.
+- **Kalan riskler:** Elle kesildiğinde trafik Perde'siz çıkar; bilinçli karardır.
+
+## 6. Açılış görevi üç gün sonra Perde'yi kapatıyordu (yüksek)
+
+- **Sorun:** Bilgisayar 72 saat açık kalınca Perde sonlandırılıyordu.
+- **Kök neden:** Windows zamanlanmış görevlerinin varsayılan süre sınırı.
+- **Yapılan değişiklik:** Görev süre sınırı olmadan kurulur, eski görev yenilenir.
+- **Etkilenen dosyalar:** `autostart.rs`
+- **Test sonucu:** Görev tanımı testleri geçti.
+- **Kalan riskler:** Oturum açılışında gerçek başlatma denenmedi.
+
+## 7. Aktarım kesilmesi ve yoğunlukta açılmayan sayfalar (yüksek)
+
+- **Sorun:** Yavaş okunan büyük indirme kesiliyor, dolu gönderim sırasında DNS ve yeni sayfalar hata veriyordu.
+- **Kök neden:** Akış başına ayrılan yer küçüktü ve dolu sıra hata sayılıyordu.
+- **Yapılan değişiklik:** İstemcide 1024, sunucuda 128 çerçevelik yer; gönderim sırası boşalana kadar bekleme.
+- **Etkilenen dosyalar:** `tunnel.rs`, `crates/perde-relay/src/server.rs`
+- **Test sonucu:** `slow_reader_keeps_a_large_transfer` 64 çerçeveyle kaldı, 1024 ile geçti; `dns_waits_for_a_busy_send_queue` geçti.
+- **Kalan riskler:** Protokolde akış denetimi yoktur. Daha da büyük ve çok yavaş okunan bir aktarım yine kesilebilir.
+
+## 8. Bağımsız incelemenin bulduğu yarışlar (kritik)
+
+- **Sorun:** Perde tam bağlanırken zorla kapatılırsa internet kalıcı olarak kapalı kalabilirdi. Başarısız bir geri alma da yeniden denenmiyordu.
+- **Kök neden:** Eski sürecin güvenlik duvarı betiği sürerken gözcü ikincisini başlatıyor, ilk ayarın yedeği siliniyordu. Temiz çıkış işareti geri almadan önce yazılıyordu.
+- **Yapılan değişiklik:** Betikler makine genelinde tek tek çalışır. Geri alma beş saniyede bir yeniden denenir. Çıkış yalnız geri alma başarılıysa temiz sayılır. Sunucu ayarı değişirken internet arada açılmaz. Kurulum, kullanıcı onayladıktan sonra Perde'yi durdurur ve interneti dosyaları kopyalamadan önce geri açar.
+- **Etkilenen dosyalar:** `policy.ps1`, `app.rs`, `watchdog.rs`, `ui.rs`, `installer/perde.iss`
+- **Test sonucu:** `overlapping_runs_keep_the_original_setting` kilitsiz betikle kaldı, kilitle geçti. Çağrı sırasını denetleyen dört yeni test geçti.
+- **Kalan riskler:** Oturum kapanırken Windows geri alma betiğini yarıda kesebilir; Perde sonraki açılışta düzeltir.
+
+## 9. Arayüz, güncelleme ve kurulum (orta)
+
+- **Sorun:** Perde ile birlikte siyah bir konsol penceresi açılıyor, İngilizce hata metinleri görünüyor, Gezgin yeniden başlayınca simge kayboluyor, güncelleme iki açılış istiyor, kurulum ve kaldırma interneti kapalı bırakabiliyordu.
+- **Kök neden:** Bu durumlar ele alınmamıştı.
+- **Yapılan değişiklik:** Pencere programı olarak derleme, Türkçe hata metinleri, simgenin yeniden eklenmesi, güncellemeden sonra yeniden başlatma, `--geri-al` komutu, kurulum programında önce durdurma sonra geri alma.
+- **Etkilenen dosyalar:** `text.rs`, `app.rs`, `ui.rs`, `main.rs`, `lib.rs`, `installer/perde.iss`
+- **Test sonucu:** Metin testleri geçti, kurulum programı yerelde derlendi.
+- **Kalan riskler:** Kurulum ve kaldırma gerçek bilgisayarda çalıştırılmadı.
+
+## Açık kalanlar
+
+- Güvenlik duvarı betiği yaklaşık iki saniye sürer ve bu sırada pencere yanıt vermez.
+- İlk ad çözümlemesi güvenli yoldan yapılamazsa sistemin çözümleyicisi kullanılır.
+- Ek başlık taşıyan IPv6 paketleri tünele alınmaz.
+- Çökme veya kopma engeli sırasında DNS sorguları Windows'un kendi izin kuralıyla dışarı çıkabilir.
+
+## Canlı deneme — 31 Aralık 2026
+
+Yayın derlemesi kurulmadan, yönetici yetkisiyle ve gerçek sunucuya karşı çalıştırıldı.
+
+| Deneme | Sonuç |
+|---|---|
+| Bağlanma | Dış adres 6 saniye içinde sunucunun adresi oldu |
+| DNS | UDP ve TCP yanıt aldı |
+| 50 MB indirme / 20 MB yükleme | Tamamlandı: 7,5 sn / 12,1 sn |
+| Tepsi menüsü, pencere, ikinci kopya | Beklendiği gibi, kapanma yok |
+| Tünelin koparılması | Web dışarı sızmadı, 12 saniyede yeniden bağlandı |
+| Uygulamanın öldürülmesi | Web 6 saniye içinde engelli, yeniden açınca bağlandı |
+| Elle kesme | İnternet normale döndü, kurallar kalktı |
+| Menüden çıkış | Süreç, kural ve yedek kalmadı |
+
+Denenmeyenler: kurulum programının kendisi, oturum açılışında otomatik başlatma, çalışan sürümün kendini güncellemesi, uzun süreli kullanım.

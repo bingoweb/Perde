@@ -23,25 +23,67 @@ fn enabled() -> bool {
     EXECUTION_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Arguments that create or update the logon task with highest privileges.
-pub fn create_args(exe: &std::path::Path) -> Vec<String> {
+/// Marks a task created by this version. Older tasks were created with Windows'
+/// default limit, which ends the program after 72 hours.
+const NO_TIME_LIMIT: &str = "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>";
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Task definition: start at the user's logon with administrator rights, without
+/// a time limit and also on battery power.
+#[must_use]
+pub fn task_xml(exe: &std::path::Path, user: &str) -> String {
+    let exe = xml_escape(&exe.display().to_string());
+    let user = xml_escape(user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    {NO_TIME_LIMIT}
+    <Priority>4</Priority>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command></Exec></Actions>
+</Task>
+"#
+    )
+}
+
+/// True when the registered task (as `schtasks /XML` prints it) needs no update.
+#[must_use]
+pub fn is_current(registered: &str) -> bool {
+    registered.contains(NO_TIME_LIMIT)
+}
+
+/// Arguments that register the task from a definition file.
+pub fn create_args(definition: &std::path::Path) -> Vec<String> {
     vec![
         "/Create".to_owned(),
         "/TN".to_owned(),
         TASK_NAME.to_owned(),
-        "/TR".to_owned(),
-        format!("\"{}\"", exe.display()),
-        "/SC".to_owned(),
-        "ONLOGON".to_owned(),
-        "/RL".to_owned(),
-        "HIGHEST".to_owned(),
+        "/XML".to_owned(),
+        definition.display().to_string(),
         "/F".to_owned(),
     ]
 }
 
-/// Arguments that query the task.
+/// Arguments that print the registered task definition.
 pub fn query_args() -> Vec<String> {
-    vec!["/Query".to_owned(), "/TN".to_owned(), TASK_NAME.to_owned()]
+    vec![
+        "/Query".to_owned(),
+        "/TN".to_owned(),
+        TASK_NAME.to_owned(),
+        "/XML".to_owned(),
+    ]
 }
 
 /// Arguments that remove the task.
@@ -54,7 +96,8 @@ pub fn delete_args() -> Vec<String> {
     ]
 }
 
-fn run_hidden(executable: &str, args: &[String]) -> Result<bool, String> {
+/// Run a command without a window; its output when it succeeded.
+fn run_hidden(executable: &str, args: &[String]) -> Result<Option<String>, String> {
     if !enabled() {
         return Err("execution disabled".to_owned());
     }
@@ -66,29 +109,46 @@ fn run_hidden(executable: &str, args: &[String]) -> Result<bool, String> {
         // CREATE_NO_WINDOW: no console flashes when schtasks runs.
         command.creation_flags(0x0800_0000);
     }
-    let status = command.status().map_err(|err| err.to_string())?;
-    Ok(status.success())
+    let output = command.output().map_err(|err| err.to_string())?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).replace('\0', "")))
 }
 
 /// Install or update the logon task for `exe`.
 pub fn install(exe: &std::path::Path) -> Result<(), String> {
-    let args = create_args(exe);
-    match run_hidden(SCHTASKS, &args)? {
-        true => Ok(()),
-        false => Err("schtasks /Create failed".to_owned()),
+    if !enabled() {
+        return Err("execution disabled".to_owned());
     }
+    let variable = |name| std::env::var(name).map_err(|err| format!("{name}: {err}"));
+    let user = format!("{}\\{}", variable("USERDOMAIN")?, variable("USERNAME")?);
+    // Written beside the program, where only administrators may write: the task
+    // runs elevated, so nobody else may be able to change its definition.
+    let definition = exe.with_file_name("perde-task.xml");
+    let bytes: Vec<u8> = std::iter::once(0xFEFF)
+        .chain(task_xml(exe, &user).encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(&definition, bytes).map_err(|err| err.to_string())?;
+    let created = run_hidden(SCHTASKS, &create_args(&definition));
+    let _ = std::fs::remove_file(&definition);
+    created?
+        .map(|_| ())
+        .ok_or_else(|| "schtasks /Create failed".to_owned())
 }
 
+/// Bring the logon task in line with the setting; also renews a task that an
+/// older version created.
 pub fn reconcile(wanted: bool) -> Result<(), String> {
     if !enabled() {
         return Ok(());
     }
-    if wanted != is_installed() {
-        if wanted {
-            install(&std::env::current_exe().map_err(|e| e.to_string())?)?;
-        } else {
-            remove()?;
-        }
+    let registered = registered();
+    if wanted && !registered.as_deref().is_some_and(is_current) {
+        install(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+    } else if !wanted && registered.is_some() {
+        remove()?;
     }
     if wanted == is_installed() {
         Ok(())
@@ -97,19 +157,20 @@ pub fn reconcile(wanted: bool) -> Result<(), String> {
     }
 }
 
+fn registered() -> Option<String> {
+    run_hidden(SCHTASKS, &query_args()).ok().flatten()
+}
+
 /// True when the task exists.
 pub fn is_installed() -> bool {
-    let args = query_args();
-    matches!(run_hidden(SCHTASKS, &args), Ok(true))
+    registered().is_some()
 }
 
 /// Remove the logon task.
 pub fn remove() -> Result<(), String> {
-    let args = delete_args();
-    match run_hidden(SCHTASKS, &args)? {
-        true => Ok(()),
-        false => Err("schtasks /Delete failed".to_owned()),
-    }
+    run_hidden(SCHTASKS, &delete_args())?
+        .map(|_| ())
+        .ok_or_else(|| "schtasks /Delete failed".to_owned())
 }
 
 #[cfg(test)]
@@ -118,33 +179,39 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn create_command_runs_at_logon_with_highest_privileges() {
-        let args = create_args(Path::new("C:\\Program Files\\Perde\\perde-client.exe"));
-        assert_eq!(
-            args,
-            [
-                "/Create",
-                "/TN",
-                "Perde",
-                "/TR",
-                "\"C:\\Program Files\\Perde\\perde-client.exe\"",
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ]
+    fn task_runs_elevated_at_logon_without_a_time_limit() {
+        let xml = task_xml(
+            Path::new("C:\\Program Files\\A & B\\perde-client.exe"),
+            "MSI\\tayla",
         );
+        for part in [
+            "<LogonTrigger>",
+            "<UserId>MSI\\tayla</UserId>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<Command>C:\\Program Files\\A &amp; B\\perde-client.exe</Command>",
+        ] {
+            assert!(xml.contains(part), "{part}");
+        }
+        assert!(is_current(&xml));
+    }
+
+    #[test]
+    fn a_task_with_the_default_limit_is_renewed() {
+        assert!(!is_current(
+            "<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>"
+        ));
     }
 
     #[test]
     fn query_and_delete_commands_target_the_same_task() {
-        assert_eq!(query_args(), ["/Query", "/TN", "Perde"]);
+        assert_eq!(query_args(), ["/Query", "/TN", "Perde", "/XML"]);
         assert_eq!(delete_args(), ["/Delete", "/TN", "Perde", "/F"]);
         assert_eq!(TASK_NAME, "Perde");
         assert_eq!(SCHTASKS, "schtasks.exe");
         for args in [
-            create_args(Path::new("C:\\x\\perde-client.exe")),
+            create_args(Path::new("C:\\x\\perde-task.xml")),
             query_args(),
             delete_args(),
         ] {

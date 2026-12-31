@@ -1,9 +1,10 @@
-//! Kill switch: while the tunnel is not connected, outbound traffic is blocked.
+//! Firewall policy that follows the connection.
 //!
 //! Windows Firewall lets block rules win over allow rules, so a "block all" rule
 //! would also block the tunnel itself. Instead the default outbound policy of
 //! every profile is switched to "block", and two allow rules keep Perde itself
-//! (so it can reach the relay) and loopback (so the local bridge works) open.
+//! (so it can reach the relay) and IPv4 loopback open. Windows Firewall refuses
+//! `::1` as a rule address; loopback traffic is exempt from filtering anyway.
 //! Preserve each local profile's original outbound setting across restarts.
 //! Inbound policy is never modified.
 
@@ -14,6 +15,7 @@ const POLICY: &str = include_str!("policy.ps1");
 
 static EXECUTION_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Allow running real firewall commands. Called only by the desktop entry point.
 pub fn set_execution_enabled(enabled: bool) {
     EXECUTION_ENABLED.store(enabled, Ordering::Relaxed);
 }
@@ -22,13 +24,41 @@ fn enabled() -> bool {
     EXECUTION_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Should outbound traffic be blocked for this state?
-#[must_use]
-pub fn desired_block(enabled: bool, state: ConnectionState) -> bool {
-    enabled && !state.is_connected()
+/// What the firewall should do for the current connection state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// Perde is not in use: the machine's own settings, nothing blocked.
+    Open,
+    /// The tunnel carries web and DNS; only QUIC, which it cannot carry, is blocked.
+    Tunnel,
+    /// The tunnel is wanted but down: outbound traffic is blocked by default.
+    /// Perde is let through, and so is every allow rule already on the machine.
+    Block,
 }
 
-fn apply_policy(block: bool) -> std::io::Result<bool> {
+impl Policy {
+    /// Values of `PERDE_POLICY` and `PERDE_QUIC` for policy.ps1.
+    fn script_values(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Open => ("restore", "allow"),
+            Self::Tunnel => ("restore", "block"),
+            Self::Block => ("block", "block"),
+        }
+    }
+}
+
+/// The kill switch cuts traffic only while a wanted connection is missing. A
+/// disconnected client (never started, or closed by the user) blocks nothing.
+#[must_use]
+pub fn desired_policy(enabled: bool, state: ConnectionState) -> Policy {
+    match state {
+        ConnectionState::Connected => Policy::Tunnel,
+        ConnectionState::Connecting | ConnectionState::Error if enabled => Policy::Block,
+        _ => Policy::Open,
+    }
+}
+
+fn run_policy(policy: Policy) -> std::io::Result<()> {
     let system = std::env::var_os("SystemRoot")
         .ok_or_else(|| std::io::Error::other("missing system root"))?;
     let mut cmd = std::process::Command::new(
@@ -39,20 +69,47 @@ fn apply_policy(block: bool) -> std::io::Result<bool> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    Ok(cmd
+    let (outbound, quic) = policy.script_values();
+    let output = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", POLICY])
-        .env("PERDE_POLICY", if block { "block" } else { "restore" })
+        .env("PERDE_POLICY", outbound)
+        .env("PERDE_QUIC", quic)
         .env("PERDE_BINARY", std::env::current_exe()?)
         .stdin(std::process::Stdio::null())
-        .status()?
-        .success())
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(std::io::Error::other(
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
 }
 
-/// Kill switch state machine.
+/// Run the policy script. A failure leaves its reason in the state folder:
+/// a silent failure here is what kept 0.1.8 from ever connecting.
+fn apply_policy(policy: Policy) -> bool {
+    let log = crate::watchdog::state_dir().join("policy-error.txt");
+    match run_policy(policy) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(log);
+            true
+        }
+        Err(err) => {
+            let _ = std::fs::create_dir_all(crate::watchdog::state_dir());
+            let _ = std::fs::write(log, format!("{policy:?}: {err}"));
+            false
+        }
+    }
+}
+
+/// Kill switch state holder; idempotent so repeated state changes do not spawn
+/// repeated firewall commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KillSwitch {
     enabled: bool,
-    applied: bool,
+    /// Last policy known to be active; `None` until the first success, because
+    /// an earlier run may have left anything behind.
+    applied: Option<Policy>,
     uncertain: bool,
 }
 
@@ -60,7 +117,7 @@ impl Default for KillSwitch {
     fn default() -> Self {
         Self {
             enabled: true,
-            applied: false,
+            applied: None,
             uncertain: false,
         }
     }
@@ -77,88 +134,59 @@ impl KillSwitch {
         self.enabled
     }
 
+    /// True while outbound traffic is known to be blocked.
     #[must_use]
     pub fn applied(&self) -> bool {
-        self.applied
+        self.applied == Some(Policy::Block)
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
-    /// Sync the rules with the connection state using `exec`: called with `true`
-    /// to block, `false` to lift. Returns true when the applied state changed.
+    /// Apply the policy for `state` with `exec`. Returns true when it changed.
     pub fn sync_with(
         &mut self,
         state: ConnectionState,
-        exec: &mut impl FnMut(bool) -> bool,
+        exec: &mut impl FnMut(Policy) -> bool,
     ) -> bool {
-        let want = desired_block(self.enabled, state);
-        if want == self.applied && !self.uncertain {
+        let want = desired_policy(self.enabled, state);
+        if self.applied == Some(want) && !self.uncertain {
             return false;
         }
-        if exec(want) {
-            self.applied = want;
-            self.uncertain = false;
-            true
-        } else {
-            self.uncertain = true;
-            false
-        }
-    }
-
-    pub fn restore(&mut self) {
-        self.uncertain = !remove_all();
+        self.uncertain = !exec(want);
         if !self.uncertain {
-            self.applied = false;
+            self.applied = Some(want);
         }
+        !self.uncertain
     }
 
     pub fn verified(&self) -> bool {
         !self.uncertain
     }
 
-    /// Sync with the real firewall (no-op unless execution is enabled).
+    /// Apply the policy for `state` with real firewall commands.
     pub fn sync(&mut self, state: ConnectionState) -> bool {
-        enabled() && self.sync_with(state, &mut real_exec)
+        #[cfg(test)]
+        if crate::trace::active() {
+            return self.sync_with(state, &mut crate::trace::policy);
+        }
+        enabled() && self.sync_with(state, &mut apply_policy)
     }
 }
 
-fn real_exec(block: bool) -> bool {
-    apply_policy(block).unwrap_or(false)
-}
-
-/// Apply the block policy directly (used by the crash watchdog after the client died).
+/// Block outbound traffic after a crash (used by the watchdog process).
 pub fn enforce_block() -> bool {
-    apply_policy(true).unwrap_or(false)
+    apply_policy(Policy::Block)
 }
 
-/// Block or allow UDP 443 (QUIC) so browsers fall back to TCP through the tunnel.
-pub fn set_quic_block(block: bool) -> bool {
-    if !enabled() {
-        return false;
-    }
-    let Some(system) = std::env::var_os("SystemRoot") else {
-        return false;
-    };
-    let mut cmd = std::process::Command::new(
-        std::path::PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    );
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", POLICY])
-        .env("PERDE_QUIC", if block { "block" } else { "allow" })
-        .env("PERDE_POLICY", "keep")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
+/// Remove everything Perde added to the firewall and restore the original policy.
 pub fn remove_all() -> bool {
-    !enabled() || real_exec(false)
+    #[cfg(test)]
+    if crate::trace::active() {
+        return crate::trace::policy(Policy::Open);
+    }
+    !enabled() || apply_policy(Policy::Open)
 }
 
 #[cfg(test)]
@@ -176,7 +204,104 @@ mod tests {
     fn allow_rules_keep_perde_and_loopback_open() {
         assert!(POLICY.contains("-Program $env:PERDE_BINARY"));
         assert!(POLICY.contains("127.0.0.0/8"));
-        assert!(POLICY.contains("::1"));
+    }
+
+    /// Windows Firewall itself judges every address the policy uses. The rule
+    /// object lives in memory only, so no administrator rights are needed and
+    /// nothing is changed on the machine.
+    #[cfg(windows)]
+    #[test]
+    fn windows_firewall_accepts_every_policy_address() {
+        let addresses: Vec<&str> = POLICY
+            .lines()
+            .filter_map(|line| line.split_once("-RemoteAddress "))
+            .flat_map(|(_, tail)| tail.split('|').next().unwrap_or(tail).split(','))
+            .map(|address| address.trim().trim_matches('\''))
+            .collect();
+        assert!(!addresses.is_empty());
+        for address in addresses {
+            let script = format!(
+                "$ErrorActionPreference='Stop'; (New-Object -ComObject HNetCfg.FWRule).RemoteAddresses = '{address}'"
+            );
+            let accepted = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .expect("powershell")
+                .status
+                .success();
+            assert!(accepted, "Windows Firewall rejects {address}");
+        }
+    }
+
+    /// Two real runs of the script against a pretend firewall (files instead of
+    /// profiles, a throwaway registry key): the restore of a killed client is still
+    /// running when the watchdog blocks. The original setting must survive.
+    #[cfg(windows)]
+    #[test]
+    fn overlapping_runs_keep_the_original_setting() {
+        const FAKE: &str = r#"
+$fw = $env:PERDE_FAKE
+function Get-FakeProfile { param($Name, $Profile, $PolicyStore)
+    foreach ($p in 'Domain','Private','Public') { if (!$Profile -or $Profile -eq $p) {
+        [pscustomobject]@{ Name = $p; Enabled = 'True'; DefaultOutboundAction = [IO.File]::ReadAllText("$fw\$p") } } } }
+function Set-FakeProfile { param($Profile, $DefaultOutboundAction)
+    foreach ($p in $Profile) { [IO.File]::WriteAllText("$fw\$p", $DefaultOutboundAction) } }
+function New-FakeRule { }
+function Remove-FakeRule { }
+function Get-FakeRule { if ($env:PERDE_SLOW) { [IO.File]::WriteAllText("$fw\slow", ''); Start-Sleep -Seconds 4 } }
+"#;
+        let id = std::process::id();
+        let dir = std::env::temp_dir().join(format!("perde-policy-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let profiles = ["Domain", "Private", "Public"];
+        for profile in profiles {
+            std::fs::write(dir.join(profile), "Allow").unwrap();
+        }
+        let key = format!(r"HKCU:\Software\PerdeTest-{id}");
+        let script = format!("{FAKE}{POLICY}")
+            .replace(r"HKLM:\SOFTWARE\Perde", &key)
+            .replace(r"Global\PerdePolicy", &format!(r"Local\PerdePolicy-{id}"))
+            // Other names, so no real firewall command can ever run from here.
+            .replace("-NetFirewall", "-Fake");
+        assert!(script.contains(&key) && !script.contains("HKLM:"));
+        let start = |policy: &str, slow: &str| {
+            std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .env("PERDE_POLICY", policy)
+                .env("PERDE_QUIC", "")
+                .env("PERDE_SLOW", slow)
+                .env("PERDE_FAKE", &dir)
+                .env("PERDE_BINARY", "perde-client.exe")
+                .spawn()
+                .unwrap()
+        };
+        let actions = || profiles.map(|p| std::fs::read_to_string(dir.join(p)).unwrap());
+        assert!(start("block", "").wait().unwrap().success());
+        assert_eq!(actions(), ["Block"; 3]);
+
+        let mut restore = start("restore", "1");
+        for _ in 0..300 {
+            if dir.join("slow").is_file() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut block = start("block", "");
+        assert!(restore.wait().unwrap().success());
+        assert!(block.wait().unwrap().success());
+        let after_crash = actions();
+        assert!(start("restore", "").wait().unwrap().success());
+        let restored = actions();
+        let key_left = std::process::Command::new("reg.exe")
+            .args(["delete", &key.replace("HKCU:", "HKCU"), "/f"])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after_crash, ["Block"; 3]);
+        assert_eq!(restored, ["Allow"; 3]);
+        assert!(!key_left, "restore must remove its registry key");
     }
 
     #[test]
@@ -184,6 +309,17 @@ mod tests {
         assert!(POLICY.contains("Perde Kill Switch Program"));
         assert!(POLICY.contains("Perde Kill Switch Loopback"));
         assert!(POLICY.contains("Remove-NetFirewallRule"));
+    }
+
+    #[test]
+    fn every_policy_sets_both_script_values() {
+        assert_eq!(Policy::Open.script_values(), ("restore", "allow"));
+        assert_eq!(Policy::Tunnel.script_values(), ("restore", "block"));
+        assert_eq!(Policy::Block.script_values(), ("block", "block"));
+        for value in ["block", "restore", "allow"] {
+            assert!(POLICY.contains(&format!("'{value}'")));
+        }
+        assert!(POLICY.contains("Perde QUIC Engeli"));
     }
 
     #[test]
@@ -198,78 +334,68 @@ mod tests {
 
     #[test]
     fn decisions_follow_connection_state() {
-        assert!(desired_block(true, ConnectionState::Disconnected));
-        assert!(desired_block(true, ConnectionState::Connecting));
-        assert!(desired_block(true, ConnectionState::Error));
-        assert!(!desired_block(true, ConnectionState::Connected));
-        assert!(!desired_block(false, ConnectionState::Disconnected));
-        assert!(!desired_block(false, ConnectionState::Error));
+        use ConnectionState::{Connected, Connecting, Disconnected, Error};
+        assert_eq!(desired_policy(true, Disconnected), Policy::Open);
+        assert_eq!(desired_policy(true, Connecting), Policy::Block);
+        assert_eq!(desired_policy(true, Error), Policy::Block);
+        assert_eq!(desired_policy(true, Connected), Policy::Tunnel);
+        assert_eq!(desired_policy(false, Disconnected), Policy::Open);
+        assert_eq!(desired_policy(false, Error), Policy::Open);
+        assert_eq!(desired_policy(false, Connected), Policy::Tunnel);
     }
 
     #[test]
-    fn state_machine_blocks_when_not_connected_and_lifts_when_connected() {
+    fn traffic_is_blocked_only_while_a_wanted_connection_is_missing() {
         let mut ks = KillSwitch::new();
-        assert!(ks.enabled());
+        assert!(ks.enabled() && !ks.applied());
+        let mut calls = Vec::new();
+        for state in [
+            ConnectionState::Connecting,
+            ConnectionState::Error,
+            ConnectionState::Connected,
+            ConnectionState::Connected,
+            ConnectionState::Error,
+            ConnectionState::Disconnected,
+        ] {
+            ks.sync_with(state, &mut |policy| {
+                calls.push(policy);
+                true
+            });
+        }
+        // Repeated states run no repeated command.
+        assert_eq!(
+            calls,
+            [Policy::Block, Policy::Tunnel, Policy::Block, Policy::Open]
+        );
         assert!(!ks.applied());
-        let calls = std::cell::RefCell::new(Vec::new());
-        let mut exec = |v: bool| {
-            calls.borrow_mut().push(v);
+    }
+
+    #[test]
+    fn first_sync_clears_what_an_earlier_run_left_behind() {
+        let mut ks = KillSwitch::new();
+        ks.set_enabled(false);
+        let mut calls = Vec::new();
+        assert!(ks.sync_with(ConnectionState::Disconnected, &mut |policy| {
+            calls.push(policy);
             true
-        };
-
-        assert!(ks.sync_with(ConnectionState::Connecting, &mut exec));
-        assert!(ks.applied());
-        assert_eq!(calls.borrow().as_slice(), [true]);
-
-        // Already applied: no repeated command.
-        assert!(!ks.sync_with(ConnectionState::Disconnected, &mut exec));
-        assert_eq!(calls.borrow().len(), 1);
-
-        assert!(ks.sync_with(ConnectionState::Connected, &mut exec));
-        assert!(!ks.applied());
-        assert_eq!(calls.borrow().as_slice(), [true, false]);
-
-        // Already lifted and connected: nothing to do.
-        assert!(!ks.sync_with(ConnectionState::Connected, &mut exec));
-        assert_eq!(calls.borrow().len(), 2);
-
-        // Error blocks again.
-        assert!(ks.sync_with(ConnectionState::Error, &mut exec));
-        assert!(ks.applied());
-        assert_eq!(calls.borrow().as_slice(), [true, false, true]);
+        }));
+        assert_eq!(calls, [Policy::Open]);
     }
 
     #[test]
     fn failed_command_leaves_state_unchanged_and_retries() {
         let mut ks = KillSwitch::new();
-        let mut exec = |_v: bool| false;
-        assert!(!ks.sync_with(ConnectionState::Connecting, &mut exec));
-        assert!(!ks.applied());
-        let mut ok = |_v: bool| true;
-        assert!(ks.sync_with(ConnectionState::Connecting, &mut ok));
+        assert!(!ks.sync_with(ConnectionState::Connecting, &mut |_| false));
+        assert!(!ks.applied() && !ks.verified());
+        assert!(ks.sync_with(ConnectionState::Connecting, &mut |_| true));
         assert!(ks.applied());
-    }
-
-    #[test]
-    fn disabled_kill_switch_never_blocks() {
-        let mut ks = KillSwitch::new();
-        ks.set_enabled(false);
-        let mut calls = Vec::new();
-        let mut exec = |v: bool| {
-            calls.push(v);
-            true
-        };
-        assert!(!ks.sync_with(ConnectionState::Disconnected, &mut exec));
-        assert!(!ks.sync_with(ConnectionState::Error, &mut exec));
-        assert!(calls.is_empty());
-        assert!(!ks.applied());
     }
 
     #[test]
     fn real_execution_is_disabled_in_tests() {
         let mut ks = KillSwitch::new();
-        assert!(!ks.sync(ConnectionState::Disconnected));
+        assert!(!ks.sync(ConnectionState::Connecting));
         assert!(!ks.applied());
-        remove_all();
+        assert!(remove_all());
     }
 }

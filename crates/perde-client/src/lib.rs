@@ -19,6 +19,50 @@ pub mod wire;
 pub mod tray;
 pub mod ui;
 
+/// Test double for the firewall and the watchdog: records what the application
+/// asks for, in order, on the current test thread.
+#[cfg(test)]
+pub(crate) mod trace {
+    use crate::killswitch::Policy;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        static POLICY_WORKS: Cell<bool> = const { Cell::new(true) };
+    }
+
+    pub fn begin() {
+        LOG.set(Some(Vec::new()));
+        POLICY_WORKS.set(true);
+    }
+
+    pub fn active() -> bool {
+        LOG.with_borrow(Option::is_some)
+    }
+
+    pub fn note(entry: &str) {
+        LOG.with_borrow_mut(|log| {
+            if let Some(log) = log {
+                log.push(entry.to_owned());
+            }
+        });
+    }
+
+    pub fn policy(policy: Policy) -> bool {
+        note(&format!("{policy:?}"));
+        POLICY_WORKS.get()
+    }
+
+    pub fn policy_works(works: bool) {
+        POLICY_WORKS.set(works);
+    }
+
+    /// Entries since the last call.
+    pub fn take() -> Vec<String> {
+        LOG.with_borrow_mut(|log| log.replace(Vec::new()).unwrap_or_default())
+    }
+}
+
 /// Client-area width of the main window in logical pixels (docs/DESIGN.md).
 pub const WINDOW_WIDTH: i32 = 380;
 /// Client-area height of the main window in logical pixels (docs/DESIGN.md).
@@ -93,25 +137,22 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
             }
         };
         println!("perde --duman: connected: {}", tunnel.diagnostics());
-        let mut listeners = Vec::new();
-        match tokio::net::TcpListener::bind(("0.0.0.0", crate::bridge::DEFAULT_BRIDGE_PORT)).await {
-            Ok(listener) => listeners.push(listener),
-            Err(err) => {
-                println!("perde --duman: bridge bind failed: {err}");
-                return;
-            }
-        }
-        if let Ok(listener) =
-            tokio::net::TcpListener::bind(("::", crate::bridge::DEFAULT_BRIDGE_PORT)).await
-        {
-            listeners.push(listener);
-        }
-        let ports = std::sync::Arc::new(crate::bridge::PortMap::new());
+        // Same binding and port choice as the desktop app.
+        let (bridge_port, listeners) =
+            match crate::bridge::bind_listeners(crate::bridge::DEFAULT_BRIDGE_PORT) {
+                Ok(bound) => bound,
+                Err(err) => {
+                    let err = crate::app::TrafficError::Bridge(err);
+                    println!("perde --duman: {err} ({})", err.user_message());
+                    return;
+                }
+            };
+        let ports = std::sync::Arc::new(crate::bridge::PortMap::for_port(bridge_port));
         let (dns_tx, dns_rx) = tokio::sync::mpsc::channel(128);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::channel(128);
         let health = std::sync::Arc::new(crate::health::TrafficHealth::new());
         let mut capture = match crate::capture::Capture::start(
-            crate::bridge::DEFAULT_BRIDGE_PORT,
+            bridge_port,
             tunnel.local_port(),
             std::sync::Arc::clone(&ports),
             dns_tx,
@@ -120,14 +161,12 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
         ) {
             Ok(capture) => capture,
             Err(err) => {
-                println!("perde --duman: capture start failed (administrator required?): {err}");
+                let err = crate::app::TrafficError::Capture(err);
+                println!("perde --duman: {err} ({})", err.user_message());
                 return;
             }
         };
-        println!(
-            "perde --duman: capture running for {seconds}s on bridge port {}",
-            crate::bridge::DEFAULT_BRIDGE_PORT
-        );
+        println!("perde --duman: capture running for {seconds}s on bridge port {bridge_port}");
         let bridge_tunnel = std::sync::Arc::clone(&tunnel);
         let bridge = tokio::spawn(async move {
             crate::bridge::run(listeners, bridge_tunnel, ports, dns_rx, inject_tx, health).await;
@@ -194,15 +233,21 @@ fn dns_query_packet(id: u16, name: &str, record_type: u16) -> Vec<u8> {
     out
 }
 
+/// Restore the original firewall policy (`--geri-al`). The installer runs this
+/// after it stopped Perde, so an upgrade never leaves the internet blocked.
+pub fn restore_firewall() -> bool {
+    crate::killswitch::set_execution_enabled(true);
+    let restored = crate::killswitch::remove_all();
+    println!("perde: firewall restored={restored}");
+    restored
+}
+
 /// Uninstall cleanup (`--kaldir`): restore the original firewall policy, remove
 /// the QUIC rule and the logon task so nothing Perde changed stays behind.
 pub fn uninstall_cleanup() {
     crate::autostart::set_execution_enabled(true);
-    crate::killswitch::set_execution_enabled(true);
     let _ = crate::autostart::remove();
-    let _ = crate::killswitch::set_quic_block(false);
-    let restored = crate::killswitch::remove_all();
-    println!("perde --kaldir: firewall restored={restored}");
+    restore_firewall();
 }
 
 /// DNS diagnostic (`--dns-test`): verifies a small UDP-tunnelled answer and a
@@ -471,6 +516,12 @@ fn process_usage() -> (u64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Perde once shipped as a console program and opened a black window.
+    #[test]
+    fn the_client_is_a_window_program() {
+        assert!(include_str!("main.rs").contains(r#"windows_subsystem = "windows""#));
+    }
 
     #[test]
     fn layout_constants_follow_design() {

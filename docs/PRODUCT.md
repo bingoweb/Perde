@@ -12,7 +12,7 @@ Taylan'ın evindeki MSI Windows 11 bilgisayarında çalışan Perde, internet sa
 |---|---|---|
 | Taylan (tek kullanıcı) | Evdeki MSI Windows 11 masaüstünde; bilgisayar açılır açılmaz uygulama kendiliğinden bağlanır, gün içinde hiçbir ayar yapmaz | Tarayıcı ve tüm uygulamaların web trafiği ISS'nin göremeyeceği şekilde çıkar; ISS DPI'ı içeriği okuyamaz; bağlantı düşerse internet sızmadan kesilir |
 
-Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa sürede bağlanır. Kullanıcı tarayıcıyı açar, siteye girer; ISS yalnızca VPS'e TLS bağlantısı görür. Tünel düşerse kill switch devreye girer, kullanıcı "Bağlan" düğmesine basar ya da uygulama kendisi yeniden bağlanır.
+Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa sürede bağlanır. Kullanıcı tarayıcıyı açar, siteye girer; ISS yalnızca VPS'e TLS bağlantısı görür. Tünel düşerse kill switch devreye girer ve uygulama beş saniyede bir kendisi yeniden bağlanır. Kullanıcı "Bağlantıyı kes" düğmesine basarsa internet Perde'siz, normal hâline döner (ADR-0008).
 
 ## 3. Başarı cümlesi
 

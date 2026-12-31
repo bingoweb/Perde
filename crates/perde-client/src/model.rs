@@ -69,16 +69,6 @@ impl ConnectionState {
             text::TOOLTIP_DISCONNECTED
         }
     }
-
-    /// Primary button label for this state.
-    #[must_use]
-    pub fn button_label(self) -> &'static str {
-        if self.is_connected() {
-            text::BUTTON_DISCONNECT
-        } else {
-            text::BUTTON_CONNECT
-        }
-    }
 }
 
 /// State machine holder.
@@ -124,7 +114,6 @@ mod tests {
         let model = Model::new();
         assert_eq!(model.state(), ConnectionState::Disconnected);
         assert_eq!(model.state().status_text(), "Bağlı değil");
-        assert_eq!(model.state().button_label(), "Bağlan");
         assert_eq!(model.state().tooltip(), "Perde — Bağlı değil");
     }
 
@@ -137,7 +126,6 @@ mod tests {
         model.apply(Event::Connected);
         assert_eq!(model.state(), ConnectionState::Connected);
         assert_eq!(model.state().status_text(), "Bağlı");
-        assert_eq!(model.state().button_label(), "Bağlantıyı kes");
         assert_eq!(model.state().tooltip(), "Perde — Bağlı");
     }
 

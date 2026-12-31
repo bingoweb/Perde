@@ -227,7 +227,7 @@ Perde, Windows 11 bilgisayardaki web ve DNS trafiğini VPS'teki kendi relay'ine 
 | D1 | Ürün tek kullanıcı ve tek makine içindir: Taylan'ın MSI Windows 11 bilgisayarı. Telefon, tahta veya başka cihaz istemcisi yoktur. | 0001 |
 | D2 | Tünelin uç noktası mevcut Hostinger VPS'teki `perde-relay` servisidir; dış katman Cloudflare tüneli üzerinden gerçek TLS 1.3'tür (`perde.taylansoylu.tech`). | 0002 |
 | D3 | Tünelden yalnız web (TCP 80/443) ve DNS (UDP/TCP 53) trafiği geçer; diğer trafik doğrudan çıkar. | 0003 |
-| D4 | Yakalama sistem genelindedir (WinDivert), açılışta otomatik başlar ve kill switch tünel düşünce trafiği keser. | 0004 |
+| D4 | Yakalama sistem genelindedir (WinDivert), açılışta otomatik başlar ve kill switch istenen bağlantı yokken trafiği keser; kullanıcı bağlantıyı kendisi kesince internet normale döner. | 0004, 0008 |
 | D5 | Arayüz sistem tepsisi + sade koyu penceredir; tüm kullanıcı metinleri `crates/perde-client/src/text.rs` içinde Türkçedir. | 0005 |
 | D6 | Windows istemcisi ve VPS relay'i Rust (cargo) ile yazılır; GUI çatısı kullanılmaz, Win32 API yeterlidir. | 0001 |
 
@@ -236,7 +236,7 @@ Perde, Windows 11 bilgisayardaki web ve DNS trafiğini VPS'teki kendi relay'ine 
 **Rust** (cargo, Rust 1.100.1):
 - `crates/perde-core`, `crates/perde-client` (Windows istemcisi: Win32 API), `crates/perde-relay` (VPS).
 - İzinli crate'ler `Cargo.lock`'ta olanlardır; yeni bir crate kartta adı ve sürümüyle yazılmadıkça veya ADR olmadıkça eklenmez.
-- Başlangıç: `windows = 0.101.0` (Win32). Sonraki kartların ekleyeceği adaylar: `tokio = 1.55.1`, `axum = 0.8.9`, `tokio-tungstenite = 0.30.0`, `rustls = 0.23.49`, `serde = 1.0.230`, `serde_json = 1.0.157`, `sha2 = 0.11.3`, `hmac = 0.13.0`, `rand = 0.10.5`, `clap = 4.6.10`, `windivert = 0.6.0`.
+- Başlangıç: `windows = 0.101.0` (Win32). Sonraki kartların ekleyeceği adaylar: `tokio = 1.55.1`, `axum = 0.8.9`, `tokio-tungstenite = 0.30.0`, `rustls = 0.23.49`, `serde = 1.0.230`, `serde_json = 1.0.157`, `sha2 = 0.11.3`, `hmac = 0.13.0`, `rand = 0.10.5`, `clap = 4.6.10`, `windivert = 0.6.0`, `socket2 = 0.6.7` (ADR-0008).
 - GUI çatısı, UI kütüphanesi, animasyon kütüphanesi ve ikon kütüphanesi yoktur; arayüz Win32 ile çizilir.
 - Python yalnız `uv` ile (betikler); üçüncü taraf JS paketi yoktur.
 

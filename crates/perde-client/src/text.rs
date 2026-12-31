@@ -64,12 +64,50 @@ pub const ERROR_SAVE: &str = "Ayarlar kaydedilemedi.";
 pub const ERROR_STARTUP: &str = "Otomatik başlatma ayarı uygulanamadı.";
 pub const ERROR_POLICY: &str = "Güvenlik duvarı ayarları doğrulanamadı.";
 pub const ERROR_CAPTURE: &str = "Trafik yakalama başlatılamadı.";
-pub const ERROR_LOST: &str = "Bağlantı kesildi.";
+/// The local bridge port could not be opened.
+pub const ERROR_BRIDGE: &str = "Yerel köprü açılamadı";
+/// The WinDivert driver could not be opened.
+pub const ERROR_WINDIVERT: &str = "WinDivert başlatılamadı";
+pub const ERROR_LOST: &str = "Bağlantı kesildi. Yeniden deneniyor.";
+/// Connected, but packets stopped moving.
+pub const ERROR_TRAFFIC: &str = "Trafik aktarımı durdu. Yeniden deneniyor.";
+/// The settings form was never filled in.
+pub const ERROR_CONFIG: &str = "Ayarlar'dan sunucu adresini ve anahtarı girin.";
+/// The relay could not be reached at all.
+pub const ERROR_UNREACHABLE: &str = "Sunucuya ulaşılamadı. İnternetinizi denetleyin.";
+/// The encrypted connection was refused or tampered with.
+pub const ERROR_TLS: &str = "Sunucuyla güvenli bağlantı kurulamadı.";
+/// The relay refused the token.
+pub const ERROR_AUTH: &str = "Tünel anahtarı kabul edilmedi. Ayarlar'dan düzeltin.";
+/// The relay answered with something this version does not understand.
+pub const ERROR_PROTOCOL: &str = "Sunucudan beklenmeyen bir yanıt geldi.";
 pub const ERROR_UPDATE: &str = "Güncelleme uygulanamadı.";
+
+/// A short error line with the operating system's error code.
+#[must_use]
+pub fn with_os_code(message: &str, code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("{message} (hata kodu {code})."),
+        None => format!("{message}."),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_lines_carry_the_os_code() {
+        assert_eq!(
+            with_os_code(ERROR_WINDIVERT, Some(5)),
+            "WinDivert başlatılamadı (hata kodu 5)."
+        );
+        assert_eq!(
+            with_os_code(ERROR_BRIDGE, Some(10013)),
+            "Yerel köprü açılamadı (hata kodu 10013)."
+        );
+        assert_eq!(with_os_code(ERROR_BRIDGE, None), "Yerel köprü açılamadı.");
+    }
 
     #[test]
     fn strings_are_turkish_and_not_empty() {

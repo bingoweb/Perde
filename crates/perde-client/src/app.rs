@@ -8,7 +8,8 @@ use crate::config::Config;
 use crate::health::TrafficHealth;
 use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{Tunnel, TunnelError};
+use crate::watchdog;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -20,6 +21,58 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 pub enum AppEvent {
     Connected(Arc<Tunnel>),
     Failed(String),
+}
+
+/// Why web and DNS traffic handling could not start.
+#[derive(Debug)]
+pub enum TrafficError {
+    /// The local bridge listeners could not be bound.
+    Bridge(std::io::Error),
+    /// The capture layer (WinDivert) could not be started.
+    Capture(std::io::Error),
+}
+
+impl TrafficError {
+    /// Short Turkish line for the window, with the OS error code when there is one.
+    #[must_use]
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Bridge(err) => {
+                crate::text::with_os_code(crate::text::ERROR_BRIDGE, err.raw_os_error())
+            }
+            Self::Capture(err) => match err.raw_os_error() {
+                Some(code) if err.kind() != std::io::ErrorKind::Unsupported => {
+                    crate::text::with_os_code(crate::text::ERROR_WINDIVERT, Some(code))
+                }
+                _ => crate::text::ERROR_CAPTURE.to_owned(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for TrafficError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bridge(err) => write!(f, "bridge bind failed: {err}"),
+            Self::Capture(err) => write!(f, "capture start failed: {err}"),
+        }
+    }
+}
+
+/// Short Turkish line for a failed connection attempt.
+#[must_use]
+pub fn connect_error_text(err: &TunnelError) -> &'static str {
+    match err {
+        TunnelError::BadUrl(_) => crate::text::ERROR_SERVER_URL,
+        TunnelError::AuthFailed => crate::text::ERROR_AUTH,
+        TunnelError::Tls(_) => crate::text::ERROR_TLS,
+        TunnelError::Protocol(_) | TunnelError::OpenRefused(_) => crate::text::ERROR_PROTOCOL,
+        TunnelError::Unresolved
+        | TunnelError::Timeout(_)
+        | TunnelError::Io(_)
+        | TunnelError::WebSocket(_)
+        | TunnelError::Closed => crate::text::ERROR_UNREACHABLE,
+    }
 }
 
 /// Extract the host from a tunnel URL for display (`wss://host:port/path` -> `host`).
@@ -101,12 +154,11 @@ impl App {
     pub fn update_config(&mut self, config: Config) {
         let reconnect = self.wants_connected
             && (self.config.server_url != config.server_url || self.config.token != config.token);
-        if reconnect {
-            self.disconnect();
-        }
         self.kill_switch.set_enabled(config.kill_switch);
         self.config = config;
         if reconnect {
+            // The connection stays wanted: block first, then drop the old tunnel.
+            self.model.apply(Event::DisconnectRequested);
             self.connect();
         } else {
             self.sync_kill_switch();
@@ -166,9 +218,8 @@ impl App {
     /// and block outbound traffic until the tunnel is up.
     pub fn start(&mut self) {
         let _ = autostart::reconcile(self.config.auto_start && self.config_complete());
-        if !self.config.kill_switch {
-            self.kill_switch.restore();
-        }
+        // Without the watchdog a crash would leave the kill switch to nobody.
+        let _ = watchdog::spawn(std::process::id());
         if self.config_complete() {
             self.connect();
         } else {
@@ -203,7 +254,14 @@ impl App {
     }
 
     fn sync_kill_switch(&mut self) {
-        let state = self.model.state();
+        // An unwanted connection is never a reason to block, whatever the last
+        // attempt ended with.
+        let state = if self.wants_connected {
+            self.model.state()
+        } else {
+            ConnectionState::Disconnected
+        };
+        watchdog::write_protection(self.kill_switch.enabled() && self.wants_connected);
         self.kill_switch.sync(state);
     }
 
@@ -218,16 +276,19 @@ impl App {
             return;
         }
         if !self.config_complete() {
+            self.wants_connected = false;
             self.model.apply(Event::ConnectRequested);
-            self.last_error = Some("config is incomplete".to_owned());
+            self.last_error = Some(crate::text::ERROR_CONFIG.to_owned());
             self.model.apply(Event::Failed);
             self.sync_kill_switch();
+            self.drop_link();
             return;
         }
         self.model.apply(Event::ConnectRequested);
         self.last_error = None;
         self.last_attempt = Some(Instant::now());
         self.sync_kill_switch();
+        self.drop_link();
         if !self.kill_switch.verified() {
             self.model.apply(Event::Failed);
             return;
@@ -243,7 +304,7 @@ impl App {
                     let _ = tx.send(AppEvent::Connected(Arc::new(tunnel)));
                 }
                 Err(err) => {
-                    let _ = tx.send(AppEvent::Failed(err.to_string()));
+                    let _ = tx.send(AppEvent::Failed(connect_error_text(&err).to_owned()));
                 }
             }
         });
@@ -253,16 +314,33 @@ impl App {
     pub fn disconnect(&mut self) {
         self.wants_connected = false;
         self.model.apply(Event::DisconnectRequested);
+        self.last_attempt = Some(Instant::now());
         self.sync_kill_switch();
+        self.drop_link();
+    }
+
+    /// Stop the capture and close the tunnel, if any.
+    fn drop_link(&mut self) {
         self.stop_traffic();
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close();
         }
     }
 
-    /// Primary button: connect when idle, disconnect when connected.
+    /// Label of the primary button. While a connection is wanted the button always
+    /// offers the way out, because a failed one keeps the internet blocked.
+    #[must_use]
+    pub fn button_label(&self) -> &'static str {
+        if self.wants_connected {
+            crate::text::BUTTON_DISCONNECT
+        } else {
+            crate::text::BUTTON_CONNECT
+        }
+    }
+
+    /// Primary button: connect when idle, otherwise stop connecting or disconnect.
     pub fn toggle(&mut self) {
-        if self.tunnel.is_some() {
+        if self.wants_connected {
             self.disconnect();
         } else {
             self.connect();
@@ -284,9 +362,9 @@ impl App {
                                 self.sync_kill_switch();
                                 changed = true;
                             }
-                            Err(_) => {
+                            Err(err) => {
                                 tunnel.close();
-                                self.last_error = Some(crate::text::ERROR_CAPTURE.to_owned());
+                                self.last_error = Some(err.user_message());
                                 self.model.apply(Event::Failed);
                                 self.sync_kill_switch();
                                 changed = true;
@@ -329,8 +407,14 @@ impl App {
             if let Some(tunnel) = self.tunnel.take() {
                 tunnel.close();
             }
-            self.last_error =
-                Some(health_failure.unwrap_or_else(|| crate::text::ERROR_LOST.to_owned()));
+            self.last_error = Some(
+                if health_failure.is_some() {
+                    crate::text::ERROR_TRAFFIC
+                } else {
+                    crate::text::ERROR_LOST
+                }
+                .to_owned(),
+            );
             changed = true;
         }
         if retry_due(
@@ -343,43 +427,42 @@ impl App {
             self.attempt_connect();
             changed = true;
         }
+        // The user left, but the firewall could not be put back: keep trying.
+        if !self.wants_connected
+            && !self.kill_switch.verified()
+            && self
+                .last_attempt
+                .is_none_or(|at| at.elapsed() >= RETRY_INTERVAL)
+        {
+            self.last_attempt = Some(Instant::now());
+            self.sync_kill_switch();
+        }
         changed
     }
 
     /// Start capturing web + DNS traffic and bridging it into the tunnel.
     /// Any failure (bridge port busy, capture not permitted) is returned to the
     /// caller, which fails the connection instead of leaking traffic unproxied.
-    fn start_traffic(&mut self, tunnel: Arc<Tunnel>) -> Result<(), String> {
+    fn start_traffic(&mut self, tunnel: Arc<Tunnel>) -> Result<(), TrafficError> {
         self.stop_traffic();
         // poll() runs on the UI thread; entering the runtime gives from_std/spawn
         // the reactor context they need.
         let _guard = self.rt().enter();
-        let mut listeners = Vec::new();
-        let std_listener = std::net::TcpListener::bind(("0.0.0.0", bridge::DEFAULT_BRIDGE_PORT))
-            .map_err(|err| format!("bridge IPv4 bind failed: {err}"))?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|err| format!("bridge IPv4 nonblocking failed: {err}"))?;
-        listeners.push(
-            tokio::net::TcpListener::from_std(std_listener)
-                .map_err(|err| format!("bridge IPv4 listener failed: {err}"))?,
-        );
-        let ipv6 = std::net::TcpListener::bind(("::", bridge::DEFAULT_BRIDGE_PORT))
-            .map_err(|e| e.to_string())?;
-        ipv6.set_nonblocking(true).map_err(|e| e.to_string())?;
-        listeners.push(tokio::net::TcpListener::from_std(ipv6).map_err(|e| e.to_string())?);
-        let ports = Arc::new(PortMap::new());
+        let (bridge_port, listeners) =
+            bridge::bind_listeners(bridge::DEFAULT_BRIDGE_PORT).map_err(TrafficError::Bridge)?;
+        let ports = Arc::new(PortMap::for_port(bridge_port));
         let (dns_tx, dns_rx) = tokio::sync::mpsc::channel(128);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::channel(128);
         let health = Arc::new(TrafficHealth::new());
         let capture = Capture::start(
-            bridge::DEFAULT_BRIDGE_PORT,
+            bridge_port,
             tunnel.local_port(),
             Arc::clone(&ports),
             dns_tx,
             inject_rx,
             Arc::clone(&health),
-        )?;
+        )
+        .map_err(TrafficError::Capture)?;
         let bridge_tunnel = Arc::clone(&tunnel);
         let bridge_health = Arc::clone(&health);
         let bridge = self.rt().spawn(async move {
@@ -411,13 +494,13 @@ impl App {
     /// Close the tunnel on exit and remove the firewall rules it created.
     pub fn shutdown(&mut self) -> bool {
         self.wants_connected = false;
-        self.stop_traffic();
-        if let Some(tunnel) = self.tunnel.take() {
-            tunnel.close();
-        }
-        crate::watchdog::mark_clean_exit();
+        self.drop_link();
+        // Only a restored firewall is a clean exit; otherwise the watchdog restores.
+        watchdog::write_protection(false);
         let restored = killswitch::remove_all();
-        let _ = killswitch::set_quic_block(false);
+        if restored {
+            watchdog::mark_clean_exit();
+        }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
@@ -438,13 +521,32 @@ mod tests {
     }
 
     #[test]
+    fn traffic_errors_name_the_failing_layer_and_os_code() {
+        let bridge = TrafficError::Bridge(std::io::Error::from_raw_os_error(10013));
+        assert_eq!(
+            bridge.user_message(),
+            "Yerel köprü açılamadı (hata kodu 10013)."
+        );
+        let driver = TrafficError::Capture(std::io::Error::from_raw_os_error(5));
+        assert_eq!(
+            driver.user_message(),
+            "WinDivert başlatılamadı (hata kodu 5)."
+        );
+        let unsupported = TrafficError::Capture(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "capture is only available on Windows",
+        ));
+        assert_eq!(unsupported.user_message(), crate::text::ERROR_CAPTURE);
+    }
+
+    #[test]
     fn missing_config_fails_without_network() {
         let mut app = App::new(Config::default());
         app.connect();
         assert_eq!(app.state(), ConnectionState::Error);
         assert!(app.tunnel().is_none());
         assert!(!app.poll());
-        assert_eq!(app.detail_line(), "config is incomplete");
+        assert_eq!(app.detail_line(), crate::text::ERROR_CONFIG);
     }
 
     #[test]
@@ -453,9 +555,48 @@ mod tests {
         assert_eq!(app.detail_line(), "");
         app.connect();
         assert_eq!(app.state(), ConnectionState::Error);
-        assert_eq!(app.detail_line(), "config is incomplete");
+        assert_eq!(app.detail_line(), crate::text::ERROR_CONFIG);
         app.disconnect();
         assert_eq!(app.detail_line(), "");
+    }
+
+    #[test]
+    fn button_offers_a_way_out_while_a_connection_is_wanted() {
+        let mut app = App::new(complete_config());
+        assert_eq!(app.button_label(), crate::text::BUTTON_CONNECT);
+        app.toggle();
+        assert_eq!(app.state(), ConnectionState::Connecting);
+        assert_eq!(app.button_label(), crate::text::BUTTON_DISCONNECT);
+        // A failed attempt keeps retrying, so the button still disconnects.
+        app.model.apply(Event::Failed);
+        assert_eq!(app.button_label(), crate::text::BUTTON_DISCONNECT);
+        app.toggle();
+        assert_eq!(app.state(), ConnectionState::Disconnected);
+        assert_eq!(app.button_label(), crate::text::BUTTON_CONNECT);
+    }
+
+    #[test]
+    fn an_incomplete_config_never_asks_for_protection() {
+        let mut app = App::new(Config::default());
+        app.connect();
+        assert_eq!(app.state(), ConnectionState::Error);
+        assert_eq!(app.button_label(), crate::text::BUTTON_CONNECT);
+    }
+
+    #[test]
+    fn connection_errors_are_turkish_and_name_the_remedy() {
+        assert_eq!(
+            connect_error_text(&TunnelError::AuthFailed),
+            "Tünel anahtarı kabul edilmedi. Ayarlar'dan düzeltin."
+        );
+        assert_eq!(
+            connect_error_text(&TunnelError::Unresolved),
+            connect_error_text(&TunnelError::Timeout("connect"))
+        );
+        assert_eq!(
+            connect_error_text(&TunnelError::BadUrl("missing host")),
+            crate::text::ERROR_SERVER_URL
+        );
     }
 
     #[test]
@@ -538,6 +679,61 @@ mod tests {
         ));
         assert!(!retry_due(now, None, ConnectionState::Error, true, true));
         assert_eq!(RETRY_INTERVAL, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn start_brings_up_the_watchdog_and_blocks_before_connecting() {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        app.start();
+        assert_eq!(crate::trace::take(), ["watchdog", "wanted", "Block"]);
+    }
+
+    #[test]
+    fn a_failed_restore_after_disconnect_is_retried() {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        app.connect();
+        crate::trace::policy_works(false);
+        app.disconnect();
+        crate::trace::take();
+        app.poll();
+        assert!(crate::trace::take().is_empty(), "too early");
+        crate::trace::policy_works(true);
+        app.last_attempt = Some(Instant::now() - RETRY_INTERVAL);
+        app.poll();
+        assert_eq!(crate::trace::take(), ["unwanted", "Open"]);
+        app.last_attempt = Some(Instant::now() - RETRY_INTERVAL);
+        app.poll();
+        assert!(crate::trace::take().is_empty(), "already restored");
+    }
+
+    #[test]
+    fn new_server_settings_never_open_the_firewall_in_between() {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        app.connect();
+        app.model.apply(Event::Connected);
+        app.sync_kill_switch();
+        crate::trace::take();
+        app.update_config(Config {
+            token: "other".to_owned(),
+            ..complete_config()
+        });
+        assert_eq!(app.state(), ConnectionState::Connecting);
+        assert_eq!(crate::trace::take(), ["wanted", "Block"]);
+    }
+
+    #[test]
+    fn exit_is_clean_only_after_the_firewall_was_restored() {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        assert!(app.shutdown());
+        assert_eq!(crate::trace::take(), ["unwanted", "Open", "clean"]);
+        let mut app = App::new(complete_config());
+        crate::trace::policy_works(false);
+        assert!(!app.shutdown());
+        assert_eq!(crate::trace::take(), ["unwanted", "Open"]);
     }
 
     #[test]

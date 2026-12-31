@@ -25,8 +25,11 @@ pub fn outbound_filter(exclude_local_port: u16) -> String {
 /// WinDivert filter for packets coming back to the rewritten connections.
 // WinDivert treats loopback packets (our local bridge replies) as outbound, so the
 // return filter also matches loopback traffic.
-pub const RETURN_FILTER: &str =
-    "(inbound or loopback) and ((tcp and tcp.SrcPort == 18080) or (udp and udp.SrcPort == 53))";
+pub fn return_filter(port: u16) -> String {
+    format!(
+        "(inbound or loopback) and ((tcp and tcp.SrcPort == {port}) or (udp and udp.SrcPort == 53))"
+    )
+}
 
 /// What the capture loop should do with an outbound IPv4 packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,9 +270,9 @@ impl Capture {
         exclude_local_port: u16,
         ports: Arc<PortMap>,
         dns_tx: tokio::sync::mpsc::Sender<DnsRequest>,
-        inject_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        inject_rx: tokio::sync::mpsc::Receiver<crate::bridge::Injection>,
         health: Arc<TrafficHealth>,
-    ) -> Result<Self, String> {
+    ) -> std::io::Result<Self> {
         #[cfg(windows)]
         {
             let inner = win::WinCapture::start(
@@ -292,7 +295,10 @@ impl Capture {
                 inject_rx,
                 health,
             );
-            Err("capture is only available on Windows".to_owned())
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "capture is only available on Windows",
+            ))
         }
     }
 
@@ -317,8 +323,8 @@ impl Capture {
 #[cfg(windows)]
 mod win {
     use super::{
-        Action, RETURN_FILTER, handle_outbound_ipv4, handle_outbound_ipv6, handle_return_ipv4,
-        handle_return_ipv6,
+        Action, handle_outbound_ipv4, handle_outbound_ipv6, handle_return_ipv4, handle_return_ipv6,
+        return_filter,
     };
     use crate::bridge::{DnsRequest, PortMap};
     use crate::health::TrafficHealth;
@@ -333,8 +339,8 @@ mod win {
     // Only the last Arc closes it, after all calls have returned.
     struct SharedHandle(HANDLE);
     impl SharedHandle {
-        fn new(filter: &str) -> Result<Self, String> {
-            let filter = std::ffi::CString::new(filter).map_err(|e| e.to_string())?;
+        fn new(filter: &str) -> std::io::Result<Self> {
+            let filter = std::ffi::CString::new(filter)?;
             // SAFETY: filter stays alive for the call and has a terminating NUL.
             let handle = unsafe {
                 sys::WinDivertOpen(
@@ -345,7 +351,7 @@ mod win {
                 )
             };
             if handle.is_invalid() {
-                return Err(std::io::Error::last_os_error().to_string());
+                return Err(std::io::Error::last_os_error());
             }
             Ok(Self(handle))
         }
@@ -414,12 +420,12 @@ mod win {
             exclude_local_port: u16,
             ports: Arc<PortMap>,
             dns_tx: mpsc::Sender<DnsRequest>,
-            mut inject_rx: mpsc::Receiver<Vec<u8>>,
+            mut inject_rx: mpsc::Receiver<crate::bridge::Injection>,
             health: Arc<TrafficHealth>,
-        ) -> Result<Self, String> {
+        ) -> std::io::Result<Self> {
             let filter = super::outbound_filter(exclude_local_port);
             let outbound = Arc::new(SharedHandle::new(&filter)?);
-            let inbound = Arc::new(SharedHandle::new(RETURN_FILTER)?);
+            let inbound = Arc::new(SharedHandle::new(&return_filter(bridge_port))?);
 
             let mut capture = Self {
                 outbound,
@@ -482,7 +488,10 @@ mod win {
                                     worker_out_health.record_tcp_error();
                                 }
                             }
-                            Some(Action::Dns(request)) => {
+                            Some(Action::Dns(mut request)) => {
+                                // SAFETY: a network-layer handle fills the Network arm.
+                                let network = unsafe { address.union_field.Network };
+                                request.interface = [network.interface_id, network.subinterface_id];
                                 if dns_tx.try_send(request).is_err() {
                                     worker_out_health.record_dropped_dns();
                                 }
@@ -502,8 +511,7 @@ mod win {
                     if !worker_stopping.load(Ordering::Relaxed) {
                         worker_out_health.fail("capture worker stopped");
                     }
-                })
-                .map_err(|err| format!("cannot start capture thread: {err}"))?;
+                })?;
 
             capture.worker = Some(worker);
             let worker_in_health = Arc::clone(&health);
@@ -536,21 +544,25 @@ mod win {
                     if !worker_in_stopping.load(Ordering::Relaxed) {
                         worker_in_health.fail("return worker stopped");
                     }
-                })
-                .map_err(|err| format!("cannot start return thread: {err}"))?;
+                })?;
 
             capture.returner = Some(returner);
             let inject_out = Arc::clone(&capture.outbound);
             let inject_health = Arc::clone(&health);
             capture.injector = Some(
                 tokio::runtime::Handle::try_current()
-                    .map_err(|err| err.to_string())?
+                    .map_err(std::io::Error::other)?
                     .spawn(async move {
                         while let Some(reply) = inject_rx.recv().await {
                             let mut address = Address::default();
                             address.set_outbound(false);
-                            address.set_ipv6(reply.first().is_some_and(|b| b >> 4 == 6));
-                            if !inject_out.send(reply, &address) {
+                            address.set_ipv6(reply.packet.first().is_some_and(|b| b >> 4 == 6));
+                            // WinDivertSend uses the interface for inbound injection.
+                            address.union_field.Network = sys::address::WINDIVERT_DATA_NETWORK {
+                                interface_id: reply.interface[0],
+                                subinterface_id: reply.interface[1],
+                            };
+                            if !inject_out.send(reply.packet, &address) {
                                 inject_health.record_tcp_error();
                             }
                         }
@@ -764,7 +776,8 @@ mod tests {
         assert!(FILTER.contains("tcp.DstPort == 443"));
         assert!(FILTER.contains("udp.DstPort == 53"));
         assert!(!FILTER.contains("22"));
-        assert!(RETURN_FILTER.contains("inbound"));
-        assert!(RETURN_FILTER.contains("18080"));
+        assert!(return_filter(18080).contains("inbound"));
+        assert!(return_filter(18080).contains("18080"));
+        assert!(return_filter(52311).contains("tcp.SrcPort == 52311"));
     }
 }

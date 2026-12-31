@@ -64,8 +64,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\perde-client.exe"; WorkingDir
 Filename: "{app}\perde-client.exe"; Description: "Perde'yi şimdi başlat"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; Perde is stopped first (CurUninstallStepChanged), so nothing can block traffic again after this step.
 Filename: "{app}\perde-client.exe"; Parameters: "--kaldir"; Flags: runhidden waituntilterminated; RunOnceId: "PerdeCleanup"
-Filename: "{sys}\taskkill.exe"; Parameters: "/IM perde-client.exe /F /T"; Flags: runhidden waituntilterminated; RunOnceId: "PerdeStop"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\Perde"
@@ -74,13 +74,37 @@ Type: filesandordirs; Name: "{commonappdata}\Perde"
 Type: filesandordirs; Name: "{app}"
 
 [Code]
-function InitializeSetup(): Boolean;
+// Stop a running Perde and its watchdog. The marker tells the watchdog that this
+// is not a crash; the next start of Perde removes it. User configuration in
+// %APPDATA%\Perde stays untouched.
+procedure StopPerde();
+var
+  ResultCode: Integer;
+  StateDir: String;
+begin
+  StateDir := ExpandConstant('{commonappdata}\Perde');
+  ForceDirectories(StateDir);
+  SaveStringToFile(StateDir + '\stop.flag', 'setup', False);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM perde-client.exe /F /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+// Runs when the user has confirmed the installation, so closing the wizard earlier
+// leaves Perde running. Stopping a protected client may leave outbound traffic
+// blocked: the new client undoes that at once, whether or not the copy succeeds.
+// An installed 0.1.8 does not know --geri-al, hence the temporary copy.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  // Stop a running Perde (and its watchdog) so the files can be replaced; user
-  // configuration in %APPDATA%\Perde stays untouched during install/upgrade.
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM perde-client.exe /F /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Result := True;
+  StopPerde();
+  ExtractTemporaryFile('WinDivert.dll');
+  ExtractTemporaryFile('perde-client.exe');
+  Exec(ExpandConstant('{tmp}\perde-client.exe'), '--geri-al', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
 end;
 
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopPerde();
+end;

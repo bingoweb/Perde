@@ -18,6 +18,9 @@ use tokio_tungstenite::{WebSocketStream, client_async};
 
 /// Maximum bytes carried by one Data frame on the wire.
 pub const CHUNK_SIZE: usize = 32_768;
+/// Frames kept for an application that reads slower than the tunnel delivers
+/// (at most 32 MiB per stream). A stream that falls further behind is closed.
+pub const STREAM_BUFFER_FRAMES: usize = 1024;
 
 /// Timeout for connecting and for the tunnel handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,6 +41,7 @@ pub const PAD_EVERY: u32 = 8;
 #[derive(Debug)]
 pub enum TunnelError {
     BadUrl(&'static str),
+    Unresolved,
     Timeout(&'static str),
     Io(std::io::Error),
     Tls(String),
@@ -52,6 +56,7 @@ impl fmt::Display for TunnelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadUrl(reason) => write!(f, "invalid tunnel url: {reason}"),
+            Self::Unresolved => write!(f, "relay name could not be resolved"),
             Self::Timeout(stage) => write!(f, "tunnel {stage} timed out"),
             Self::Io(err) => write!(f, "tunnel io error: {err}"),
             Self::Tls(reason) => write!(f, "tunnel TLS error: {reason}"),
@@ -281,7 +286,7 @@ impl Tunnel {
         // session does not go to the local ISP resolver.
         let addresses = resolve_relay_host(&host).await;
         if addresses.is_empty() {
-            return Err(TunnelError::BadUrl("host could not be resolved"));
+            return Err(TunnelError::Unresolved);
         }
         let mut last_error = None;
         let mut connected = None;
@@ -389,12 +394,15 @@ impl Tunnel {
         )
     }
 
-    fn send_command(&self, command: Command) -> Result<(), TunnelError> {
+    /// Queue a command. A full queue (a large upload in progress) is waited for:
+    /// refusing would fail every new page and DNS lookup during the upload.
+    async fn send_command(&self, command: Command) -> Result<(), TunnelError> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(TunnelError::Closed);
         }
-        self.cmd_tx
-            .try_send(command)
+        tokio::time::timeout(CONNECT_TIMEOUT, self.cmd_tx.send(command))
+            .await
+            .map_err(|_| TunnelError::Timeout("send"))?
             .map_err(|_| TunnelError::Closed)
     }
 
@@ -415,13 +423,13 @@ impl Tunnel {
             .lock()
             .expect("open waiters lock")
             .insert(stream_id, wait_tx);
-        let (data_tx, data_rx) = mpsc::channel(64);
+        let (data_tx, data_rx) = mpsc::channel(STREAM_BUFFER_FRAMES);
         self.streams
             .lock()
             .expect("streams lock")
             .insert(stream_id, data_tx);
         let frame = Frame::new(FrameKind::Open, stream_id, open_payload(host, port));
-        if let Err(err) = self.send_command(Command::Frame(frame)) {
+        if let Err(err) = self.send_command(Command::Frame(frame)).await {
             self.open_waiters
                 .lock()
                 .expect("open waiters lock")
@@ -476,7 +484,7 @@ impl Tunnel {
             .expect("dns waiters lock")
             .insert(stream_id, wait_tx);
         let frame = Frame::new(FrameKind::DnsQuery, stream_id, query.to_vec());
-        if let Err(err) = self.send_command(Command::Frame(frame)) {
+        if let Err(err) = self.send_command(Command::Frame(frame)).await {
             self.dns_waiters
                 .lock()
                 .expect("dns waiters lock")
@@ -989,6 +997,66 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn slow_reader_keeps_a_large_transfer() {
+        let addr = fake_relay("local").await;
+        let tunnel = Tunnel::connect(&format!("ws://{addr}/tunnel"), "local")
+            .await
+            .unwrap();
+        let mut stream = tunnel.open_tcp("slow.example", 443).await.unwrap();
+        let total = 200;
+        for _ in 0..total {
+            stream.send(&[7]).await.unwrap();
+        }
+        // The application reads nothing until everything has come back.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while tunnel.stats().frames_received <= total {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the echo never arrived");
+        let mut received = 0;
+        while received < total {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                .await
+                .expect("stalled")
+                .expect("the stream was cut");
+            received += chunk.len() as u64;
+        }
+        assert_eq!(received, total);
+    }
+
+    #[tokio::test]
+    async fn dns_waits_for_a_busy_send_queue() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        cmd_tx
+            .try_send(Command::Frame(Frame::new(FrameKind::Pad, 0, Vec::new())))
+            .unwrap();
+        let tunnel = Tunnel {
+            cmd_tx,
+            streams: Arc::default(),
+            open_waiters: Arc::default(),
+            dns_waiters: Arc::default(),
+            counters: Arc::new(Counters::new()),
+            next_id: AtomicU32::new(1),
+            closed: Arc::new(AtomicBool::new(false)),
+            endpoint: String::new(),
+            tls: TlsInfo::default(),
+            local_port: 0,
+        };
+        let answer = async {
+            cmd_rx.recv().await.unwrap();
+            let Some(Command::Frame(frame)) = cmd_rx.recv().await else {
+                panic!("the query was dropped");
+            };
+            let waiter = tunnel.dns_waiters.lock().unwrap().remove(&frame.stream_id);
+            waiter.unwrap().send(b"answer".to_vec()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(tunnel.resolve(b"query"), answer);
+        assert_eq!(reply.unwrap(), b"answer");
     }
 
     #[test]

@@ -32,7 +32,7 @@ Sade, koyu, abartısız bir Windows masaüstü aracı: sistem tepsisinde küçü
 Pencere 380 × 230 px (istemci alanı), tek sütun, sol ve sağ kenar boşluğu 24 px:
 - Üstte 20 px boşluk, "Perde" başlığı.
 - Başlığın 32 px altında durum satırı: 8 px çaplı yuvarlak nokta + 8 px boşluk + durum metni ("Bağlı değil").
-- Altta 24 px boşluk ve 40 px yüksekliğinde, 8 px köşe yarıçaplı, pencere genişliğini dolduran "Bağlan" düğmesi; bağlıyken "Bağlantıyı kes" olur.
+- Altta 24 px boşluk ve 40 px yüksekliğinde, 8 px köşe yarıçaplı, pencere genişliğini dolduran "Bağlan" düğmesi; bağlantı istendiği sürece (bağlanırken, bağlıyken ve yeniden denerken) "Bağlantıyı kes" olur.
 - Pencere başlık çubuğu koyu temaya uyar (Windows 11 karanlık başlık çubuğu).
 - Kapatma düğmesi pencereyi kapatır, uygulama tepside kalır; çıkış tepsi menüsündedir.
 
@@ -46,4 +46,4 @@ Tepsi simgesi 16×16 ve 32×32 px basit bir "perde" işareti: koyu zemin üzerin
 
 ## 7. Metin dili
 
-Sade, kısa, günlük dil: "Bağlı değil", "Bağlan", "Bağlantıyı kes", "Ayarlar", "Çıkış". Hata metinleri ne olduğunu ve ne yapılacağını tek cümlede söyler; teknik terim, kod ya da yığın izi görünmez. Bütün metinler `crates/perde-client/src/text.rs` içindedir.
+Sade, kısa, günlük dil: "Bağlı değil", "Bağlan", "Bağlantıyı kes", "Ayarlar", "Çıkış". Hata metinleri ne olduğunu ve ne yapılacağını tek cümlede söyler; teknik terim ya da yığın izi görünmez. Yalnız sürücü ve yerel köprü hatasında, nedeni bulunabilsin diye Windows hata kodu parantez içinde yazılır. Bütün metinler `crates/perde-client/src/text.rs` içindedir.

@@ -1,3 +1,7 @@
+// A window program: without this Windows opens a console beside the window, and
+// closing that console would end Perde. Commands attach to the caller's console.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args
@@ -18,6 +22,9 @@ fn main() {
         let config_override = args.get(pos + 2).map(String::as_str);
         perde_client::smoke(seconds, config_override);
         return;
+    }
+    if args.iter().any(|arg| arg == "--geri-al") {
+        std::process::exit(i32::from(!perde_client::restore_firewall()));
     }
     if args.iter().any(|arg| arg == "--kaldir") {
         perde_client::uninstall_cleanup();

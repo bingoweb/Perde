@@ -16,7 +16,10 @@ mod platform {
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
     use std::sync::LazyLock;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
+        WPARAM,
+    };
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
@@ -26,17 +29,20 @@ mod platform {
         SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRect, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyMenu, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD,
-        GetClientRect, GetCursorPos, GetMessageW, GetWindowTextW, IDC_ARROW, IDI_APPLICATION,
-        LoadCursorW, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassExW,
-        SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+        AdjustWindowRect, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
+        CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+        ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, FindWindowW, GetClientRect, GetCursorPos,
+        GetMessageW, GetWindowTextW, IDC_ARROW, IDI_APPLICATION, IsIconic, IsWindowVisible,
+        LoadCursorW, LoadIconW, MB_ICONERROR, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+        MessageBoxW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE,
+        SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
         SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_CLOSE,
-        WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT,
-        WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+        WM_CTLCOLOREDIT, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
         WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     };
 
@@ -152,7 +158,6 @@ mod platform {
         config_path: PathBuf,
         tray: Option<Tray>,
         hwnd: HWND,
-        visible: bool,
         tooltip: &'static str,
         fonts: Fonts,
         check_kill: bool,
@@ -164,7 +169,9 @@ mod platform {
     }
 
     fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-        UI.with(|cell| cell.borrow_mut().as_mut().map(f))
+        // Synchronous control notifications can re-enter the window procedure.
+        // A nested poll may wait for the next timer tick.
+        UI.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
     }
 
     fn invalidate(hwnd: HWND) {
@@ -333,7 +340,8 @@ mod platform {
         x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
     }
 
-    unsafe fn paint_main(hdc: HDC, rc: &RECT, state: ConnectionState, detail: &str, fonts: &Fonts) {
+    unsafe fn paint_main(hdc: HDC, rc: &RECT, app: &App, fonts: &Fonts) {
+        let (state, detail) = (app.state(), app.detail_line());
         unsafe {
             let title_rect = RECT {
                 left: MARGIN,
@@ -396,7 +404,7 @@ mod platform {
                 draw_text(
                     hdc,
                     &detail_rect,
-                    detail,
+                    &detail,
                     COLOR_MUTED,
                     fonts.small,
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
@@ -404,7 +412,7 @@ mod platform {
             }
 
             let button = primary_rect(rc);
-            draw_button(hdc, &button, state.button_label(), true, fonts.bold);
+            draw_button(hdc, &button, app.button_label(), true, fonts.bold);
         }
     }
 
@@ -507,8 +515,7 @@ mod platform {
             fill(hdc, &rc, COLOR_BG);
             with_ui(|ui| match ui.screen {
                 Screen::Main => {
-                    let detail = ui.app.detail_line();
-                    paint_main(hdc, &rc, ui.app.state(), &detail, &ui.fonts);
+                    paint_main(hdc, &rc, &ui.app, &ui.fonts);
                 }
                 Screen::Settings => {
                     paint_settings(hdc, &rc, ui.error, ui.check_kill, ui.check_auto, &ui.fonts)
@@ -632,11 +639,9 @@ mod platform {
                         GetClientRect(ui.hwnd, &raw mut rc);
                     }
                     if inside(&primary_rect(&rc), x, y) {
-                        if ui.app.state() != ConnectionState::Connecting {
-                            ui.app.toggle();
-                            refresh_tray(ui);
-                            invalidate(ui.hwnd);
-                        }
+                        ui.app.toggle();
+                        refresh_tray(ui);
+                        invalidate(ui.hwnd);
                     } else if inside(&settings_link_rect(&rc), x, y) {
                         open_settings(ui);
                     }
@@ -660,24 +665,37 @@ mod platform {
         let _ = hwnd;
     }
 
-    fn toggle_window(ui: &mut Ui) {
-        if ui.visible {
-            unsafe {
-                ShowWindow(ui.hwnd, SW_HIDE);
-            }
-            ui.visible = false;
-        } else {
-            unsafe {
-                ShowWindow(ui.hwnd, SW_SHOW);
-                SetForegroundWindow(ui.hwnd);
-            }
-            ui.visible = true;
+    fn show_window(hwnd: HWND) {
+        unsafe {
+            // SW_SHOW leaves a minimised window minimised.
+            let how = if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindow(hwnd, how);
+            SetForegroundWindow(hwnd);
         }
     }
 
-    fn show_menu(ui: &mut Ui) {
+    fn toggle_window(hwnd: HWND) {
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                show_window(hwnd);
+            }
+        }
+    }
+
+    // TrackPopupMenu pumps messages and DestroyWindow sends WM_DESTROY
+    // synchronously. Neither may run inside a mutable borrow of UI.
+    fn show_menu(hwnd: HWND) {
         unsafe {
             let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
             let show = wide(text::TRAY_SHOW);
             let exit = wide(text::TRAY_EXIT);
             AppendMenuW(menu, MF_STRING, MENU_SHOW, show.as_ptr());
@@ -685,28 +703,57 @@ mod platform {
             AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
             let mut pt = zeroed();
             GetCursorPos(&raw mut pt);
-            SetForegroundWindow(ui.hwnd);
+            SetForegroundWindow(hwnd);
             let command = TrackPopupMenu(
                 menu,
                 TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                 pt.x,
                 pt.y,
                 0,
-                ui.hwnd,
+                hwnd,
                 null(),
             );
             DestroyMenu(menu);
             match command as usize {
-                MENU_SHOW => {
-                    ShowWindow(ui.hwnd, SW_SHOW);
-                    SetForegroundWindow(ui.hwnd);
-                    ui.visible = true;
-                }
+                MENU_SHOW => show_window(hwnd),
                 MENU_EXIT => {
-                    DestroyWindow(ui.hwnd);
+                    DestroyWindow(hwnd);
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn taskbar_created() -> u32 {
+        static MESSAGE: LazyLock<u32> = LazyLock::new(|| {
+            let name = wide("TaskbarCreated");
+            // SAFETY: name is NUL-terminated and outlives the call.
+            unsafe { RegisterWindowMessageW(name.as_ptr()) }
+        });
+        *MESSAGE
+    }
+
+    /// Take the UI out for shutdown; `None` when it is gone or in use.
+    fn take_ui() -> Option<Ui> {
+        UI.with(|cell| cell.try_borrow_mut().ok()?.take())
+    }
+
+    /// Release everything the client holds. False when the firewall could not be
+    /// restored.
+    fn finish(mut ui: Ui) -> bool {
+        if let Some(mut tray) = ui.tray.take() {
+            tray.remove();
+        }
+        let restored = ui.app.shutdown();
+        ui.fonts.destroy();
+        restored
+    }
+
+    fn show_error(message: &str) {
+        let (message, title) = (wide(message), wide(text::APP_NAME));
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe {
+            MessageBoxW(null_mut(), message.as_ptr(), title.as_ptr(), MB_ICONERROR);
         }
     }
 
@@ -763,10 +810,10 @@ mod platform {
             TRAY_CALLBACK => {
                 match (lparam & 0xFFFF) as u32 {
                     WM_LBUTTONUP => {
-                        with_ui(toggle_window);
+                        toggle_window(hwnd);
                     }
                     WM_RBUTTONUP => {
-                        with_ui(show_menu);
+                        show_menu(hwnd);
                     }
                     _ => {}
                 }
@@ -776,35 +823,46 @@ mod platform {
                 unsafe {
                     ShowWindow(hwnd, SW_HIDE);
                 }
-                with_ui(|ui| {
-                    ui.visible = false;
-                });
                 0
             }
             WM_DESTROY => {
-                with_ui(|ui| {
-                    if let Some(mut tray) = ui.tray.take() {
-                        tray.remove();
-                    }
-                    if !ui.app.shutdown() {
-                        unsafe {
-                            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                                std::ptr::null_mut(),
-                                wide(text::ERROR_POLICY).as_ptr(),
-                                wide(text::APP_NAME).as_ptr(),
-                                0x10,
-                            );
-                        }
-                    }
-                    ui.fonts.destroy();
-                });
                 unsafe {
                     PostQuitMessage(0);
                 }
                 0
             }
+            // Windows is signing out or shutting down: the process ends without
+            // returning to the message loop, so restore the machine here.
+            WM_ENDSESSION if wparam != 0 => {
+                if let Some(ui) = take_ui() {
+                    finish(ui);
+                }
+                0
+            }
+            // Explorer started (again) and forgot every tray icon.
+            _ if msg == taskbar_created() => {
+                with_ui(|ui| {
+                    if let Some(tray) = &mut ui.tray {
+                        tray.add(ui.tooltip);
+                    }
+                });
+                0
+            }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn nested_poll_does_not_panic_or_keep_the_ui_borrowed() {
+        UI.with(|cell| {
+            let outer = cell.borrow_mut();
+            // No real HWND is needed: an unavailable poll must not invalidate it.
+            let result = unsafe { wndproc(null_mut(), WM_TIMER, TIMER_POLL, 0) };
+            assert_eq!(result, 0);
+            drop(outer);
+            assert!(cell.try_borrow_mut().is_ok());
+        });
     }
 
     fn create_edit(
@@ -844,18 +902,69 @@ mod platform {
         edit
     }
 
+    /// The per-session instance mutex, held until dropped.
+    struct Instance(HANDLE);
+
+    impl Drop for Instance {
+        fn drop(&mut self) {
+            // SAFETY: this value owns the handle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Claim the per-session instance mutex. A second client would fight the
+    /// first one over WinDivert, the bridge port and the firewall rules, so it
+    /// brings the existing window forward and exits instead. A client without a
+    /// window is still closing down and is waited for.
+    fn claim_single_instance() -> Option<Instance> {
+        let name = wide("Local\\PerdeClientInstance");
+        let class_name = wide("PerdeMainWindow");
+        for _ in 0..50 {
+            // SAFETY: both names are NUL-terminated and outlive the calls.
+            unsafe {
+                let handle = CreateMutexW(null(), 0, name.as_ptr());
+                let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+                if handle.is_null() {
+                    return None;
+                }
+                let instance = Instance(handle);
+                if !exists {
+                    return Some(instance);
+                }
+                drop(instance);
+                let existing = FindWindowW(class_name.as_ptr(), null());
+                if !existing.is_null() {
+                    show_window(existing);
+                    return None;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        None
+    }
+
     /// Start the desktop application and block until it exits.
     pub fn run() {
-        if let Ok(exe) = std::env::current_exe()
-            && crate::update::apply_pending_update(&crate::update::update_dir(), &exe).is_err()
-        {
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                    std::ptr::null_mut(),
-                    wide(crate::text::ERROR_UPDATE).as_ptr(),
-                    wide(text::APP_NAME).as_ptr(),
-                    0x10,
-                );
+        let Some(instance) = claim_single_instance() else {
+            return;
+        };
+        if let Ok(exe) = std::env::current_exe() {
+            match crate::update::apply_pending_update(&crate::update::update_dir(), &exe) {
+                Ok(false) => {}
+                Ok(true) => {
+                    // This process still runs the old code: hand over to the new file.
+                    drop(instance);
+                    let started = std::process::Command::new(&exe)
+                        .arg(crate::elevation::ELEVATED_FLAG)
+                        .spawn();
+                    if started.is_err() {
+                        show_error(text::ERROR_UPDATE);
+                    }
+                    return;
+                }
+                Err(_) => show_error(text::ERROR_UPDATE),
             }
         }
         let path = config_path();
@@ -865,7 +974,7 @@ mod platform {
         let app = App::new(config);
         let tooltip = app.state().tooltip();
         unsafe {
-            let instance = GetModuleHandleW(null());
+            let module = GetModuleHandleW(null());
             let class_name = wide("PerdeMainWindow");
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -873,7 +982,7 @@ mod platform {
                 lpfnWndProc: Some(wndproc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
-                hInstance: instance,
+                hInstance: module,
                 hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
                 hbrBackground: CreateSolidBrush(COLOR_BG),
@@ -904,7 +1013,7 @@ mod platform {
                 frame.bottom - frame.top,
                 null_mut(),
                 null_mut(),
-                instance,
+                module,
                 null_mut(),
             );
             if hwnd.is_null() {
@@ -919,8 +1028,8 @@ mod platform {
             );
 
             let fonts = Fonts::create();
-            let edit_url = create_edit(instance, hwnd, EDIT_URL_Y, false, fonts.body);
-            let edit_token = create_edit(instance, hwnd, EDIT_TOKEN_Y, true, fonts.body);
+            let edit_url = create_edit(module, hwnd, EDIT_URL_Y, false, fonts.body);
+            let edit_token = create_edit(module, hwnd, EDIT_TOKEN_Y, true, fonts.body);
             let tray = Tray::new(hwnd, tooltip);
             UI.with(|cell| {
                 *cell.borrow_mut() = Some(Ui {
@@ -932,7 +1041,6 @@ mod platform {
                     config_path: path,
                     tray,
                     hwnd,
-                    visible: true,
                     tooltip,
                     fonts,
                     check_kill: config_default_kill,
@@ -946,6 +1054,8 @@ mod platform {
                 ui.app.start();
                 refresh_tray(ui);
             });
+            // Explorer runs without administrator rights; let its broadcast through.
+            ChangeWindowMessageFilterEx(hwnd, taskbar_created(), MSGFLT_ALLOW, null_mut());
             SetTimer(hwnd, TIMER_POLL, 100, None);
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
@@ -955,6 +1065,12 @@ mod platform {
                 TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }
+        }
+        // Wait until all nested callbacks have returned before taking ownership.
+        if let Some(ui) = take_ui()
+            && !finish(ui)
+        {
+            show_error(text::ERROR_POLICY);
         }
     }
 }

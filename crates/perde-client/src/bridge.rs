@@ -30,12 +30,26 @@ struct Routes {
     cursor: u16,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PortMap {
+    bridge_port: u16,
     inner: Mutex<Routes>,
 }
 
+impl Default for PortMap {
+    fn default() -> Self {
+        Self::for_port(DEFAULT_BRIDGE_PORT)
+    }
+}
+
 impl PortMap {
+    pub fn for_port(bridge_port: u16) -> Self {
+        Self {
+            inner: Mutex::default(),
+            bridge_port,
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -65,11 +79,12 @@ impl PortMap {
             });
         }
         let mut port = source.port();
-        if port == DEFAULT_BRIDGE_PORT || routes.by_port.contains_key(&port) {
+        if port == self.bridge_port || routes.by_port.contains_key(&port) {
             port = (0..16384).find_map(|_| {
                 routes.cursor = routes.cursor.wrapping_add(1);
                 let candidate = 49152 + (routes.cursor % 16384);
-                (!routes.by_port.contains_key(&candidate)).then_some(candidate)
+                (candidate != self.bridge_port && !routes.by_port.contains_key(&candidate))
+                    .then_some(candidate)
             })?;
         }
         routes.by_flow.insert(flow.clone(), port);
@@ -119,13 +134,59 @@ pub struct DnsRequest {
     pub packet: Vec<u8>,
     /// Raw DNS query bytes.
     pub query: Vec<u8>,
+    /// WinDivert interface and subinterface index the query was captured on.
+    /// The inbound reply is injected on the same interface; 0 means unknown.
+    pub interface: [u32; 2],
 }
 
-/// Rewritten packets to inject back into the network stack (inbound direction).
-pub type InjectSender = mpsc::Sender<Vec<u8>>;
+/// A rewritten packet to inject back into the network stack (inbound direction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Injection {
+    pub packet: Vec<u8>,
+    /// Interface and subinterface index for the inbound injection.
+    pub interface: [u32; 2],
+}
+
+/// Channel of packets to inject inbound.
+pub type InjectSender = mpsc::Sender<Injection>;
 
 /// TCP port the capture layer rewrites web traffic to.
 pub const DEFAULT_BRIDGE_PORT: u16 = 18080;
+
+/// Bind the two address families separately, keeping both sockets reserved.
+/// A busy preferred port is recoverable, a missing address family is not.
+pub fn bind_listeners(preferred: u16) -> std::io::Result<(u16, Vec<TcpListener>)> {
+    use socket2::{Domain, Socket, Type};
+    use std::io::{ErrorKind, Result};
+    fn pair(port: u16) -> Result<(u16, Vec<TcpListener>)> {
+        let v4 = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        let port = v4.local_addr()?.port();
+        let v6 = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+        v6.set_only_v6(true)?;
+        v6.bind(&SocketAddr::from(([0u16; 8], port)).into())?;
+        v6.listen(128)?;
+        v4.set_nonblocking(true)?;
+        v6.set_nonblocking(true)?;
+        Ok((
+            port,
+            vec![
+                TcpListener::from_std(v4)?,
+                TcpListener::from_std(v6.into())?,
+            ],
+        ))
+    }
+    let mut result = pair(preferred);
+    for _ in 0..3 {
+        let busy = |e: &std::io::Error| {
+            matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied)
+        };
+        if !result.as_ref().is_err_and(busy) {
+            break;
+        }
+        result = pair(0);
+    }
+    result
+}
 
 fn checksum(bytes: &[u8]) -> u16 {
     let mut sum: u32 = 0;
@@ -257,6 +318,7 @@ pub fn parse_dns_packet(packet: &[u8]) -> Option<DnsRequest> {
     Some(DnsRequest {
         packet: packet.to_vec(),
         query,
+        interface: [0, 0],
     })
 }
 
@@ -480,6 +542,7 @@ pub fn parse_dns_packet_v6(packet: &[u8]) -> Option<DnsRequest> {
     Some(DnsRequest {
         packet: packet.to_vec(),
         query: packet[48..40 + udp_len].to_vec(),
+        interface: [0, 0],
     })
 }
 
@@ -526,14 +589,23 @@ async fn answer_dns(
             }
         }
     };
-    let reply = if request.packet.first().is_some_and(|b| b >> 4 == 6) {
-        build_udp_reply_v6(&request.packet, &answer)
-    } else {
-        build_udp_reply(&request.packet, &answer)
-    };
-    if let Some(reply) = reply {
+    if let Some(reply) = dns_injection(&request, &answer) {
         let _ = tx.send(reply).await;
     }
+}
+
+/// Build the inbound reply for a captured DNS query, on the query's interface.
+#[must_use]
+pub fn dns_injection(request: &DnsRequest, answer: &[u8]) -> Option<Injection> {
+    let packet = if request.packet.first().is_some_and(|b| b >> 4 == 6) {
+        build_udp_reply_v6(&request.packet, answer)
+    } else {
+        build_udp_reply(&request.packet, answer)
+    }?;
+    Some(Injection {
+        packet,
+        interface: request.interface,
+    })
 }
 
 /// Run the bridge: accept rewritten TCP connections on the listeners, answer DNS requests.
@@ -706,6 +778,35 @@ mod tests {
     }
 
     #[test]
+    fn fallback_port_is_reserved_for_the_bridge() {
+        let map = PortMap::for_port(49153);
+        let alias = map
+            .register(
+                SocketAddr::from(([127, 0, 0, 1], 49153)),
+                Target {
+                    host: "example.org".into(),
+                    port: 443,
+                },
+            )
+            .unwrap();
+        assert_ne!(alias, 49153);
+    }
+
+    #[tokio::test]
+    async fn busy_port_falls_back_for_both_address_families() {
+        let busy = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let blocked = busy.local_addr().unwrap().port();
+        let (port, listeners) = bind_listeners(blocked).unwrap();
+        assert_ne!(port, blocked);
+        assert_eq!(listeners.len(), 2);
+        for (listener, ip) in listeners.iter().zip(["127.0.0.1", "::1"]) {
+            assert_eq!(listener.local_addr().unwrap().port(), port);
+            let _client = TcpStream::connect((ip, port)).await.unwrap();
+            let _peer = listener.accept().await.unwrap();
+        }
+    }
+
+    #[test]
     fn port_map_insert_lookup_remove() {
         let map = PortMap::new();
         assert!(map.is_empty());
@@ -748,6 +849,20 @@ mod tests {
             [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(request.packet.len(), 40);
+    }
+
+    #[test]
+    fn dns_reply_keeps_the_capture_interface() {
+        let mut request = parse_dns_packet(&dns_query_packet()).expect("dns packet");
+        assert_eq!(request.interface, [0, 0]);
+        request.interface = [17, 3];
+        let answer = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        let reply = dns_injection(&request, &answer).expect("reply");
+        assert_eq!(reply.interface, [17, 3]);
+        assert_eq!(
+            Some(reply.packet),
+            build_udp_reply(&request.packet, &answer)
+        );
     }
 
     #[test]
