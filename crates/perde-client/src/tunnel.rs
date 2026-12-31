@@ -970,8 +970,18 @@ where
     if challenge.kind != FrameKind::Challenge || challenge.stream_id != 0 {
         return Err(TunnelError::Protocol("expected Challenge".to_owned()));
     }
-    let proof = auth::proof(token, &challenge.payload);
-    let auth_frame = Frame::new(FrameKind::Auth, 0, proof)
+    // The relay has to take our nonce too. Without it a party that ends the outer
+    // TLS could replay an old Challenge and make us use a key a second time.
+    let offered = &challenge.payload;
+    if offered.len() != auth::NONCE_LEN + 1
+        || offered.last() != Some(&perde_core::HANDSHAKE_VERSION)
+    {
+        return Err(TunnelError::Protocol("the server is too old".to_owned()));
+    }
+    let own = auth::new_nonce();
+    let salt = [offered.as_slice(), &own].concat();
+    let answer = [auth::proof(token, &salt).as_slice(), &own].concat();
+    let auth_frame = Frame::new(FrameKind::Auth, 0, answer)
         .encode()
         .map_err(|err| TunnelError::Protocol(err.to_string()))?;
     ws.send(Message::Binary(auth_frame.into()))
@@ -1008,7 +1018,7 @@ where
     // Wakes the writer: a report is due, or one has arrived and the way is free.
     let wake = Arc::new(tokio::sync::Notify::new());
     let writer_wake = Arc::clone(&wake);
-    let mut writer_cipher = SessionCipher::client(token, &challenge.payload);
+    let mut writer_cipher = SessionCipher::client(token, &salt);
 
     tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(Duration::from_millis(100));
@@ -1089,7 +1099,7 @@ where
         Arc::clone(&closed),
         Arc::clone(&counters),
     );
-    let mut reader_cipher = SessionCipher::client(token, &challenge.payload);
+    let mut reader_cipher = SessionCipher::client(token, &salt);
     tokio::spawn(async move {
         let (streams, open_waiters, dns_waiters, closed, counters) = reader;
         while let Ok(Some(message)) = tokio::time::timeout(DEAD_AFTER, source.next()).await {
@@ -1313,6 +1323,11 @@ mod tests {
         vec![seed; 32]
     }
 
+    /// What a current relay opens the handshake with.
+    fn challenge(seed: u8) -> Vec<u8> {
+        [nonce(seed), vec![perde_core::HANDSHAKE_VERSION]].concat()
+    }
+
     async fn send_frame<S>(ws: &mut WebSocketStream<S>, frame: Frame)
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -1371,17 +1386,19 @@ mod tests {
                     let Ok(mut ws) = accept_async(tcp).await else {
                         return;
                     };
-                    send_frame(&mut ws, Frame::new(FrameKind::Challenge, 0, nonce(5))).await;
+                    let offered = Frame::new(FrameKind::Challenge, 0, challenge(5));
+                    send_frame(&mut ws, offered).await;
                     let Some(auth_frame) = next_frame(&mut ws).await else {
                         return;
                     };
-                    let expected = auth::proof(token, &nonce(5));
-                    if auth_frame.kind != FrameKind::Auth || auth_frame.payload != expected {
+                    let (proof, own) = auth_frame.payload.split_at(auth::NONCE_LEN);
+                    let salt = [challenge(5).as_slice(), own].concat();
+                    if auth_frame.kind != FrameKind::Auth || proof != auth::proof(token, &salt) {
                         send_frame(&mut ws, Frame::new(FrameKind::AuthFail, 0, Vec::new())).await;
                         return;
                     }
                     send_frame(&mut ws, Frame::new(FrameKind::AuthOk, 0, Vec::new())).await;
-                    let mut cipher = SessionCipher::server(token, &nonce(5));
+                    let mut cipher = SessionCipher::server(token, &salt);
                     while let Some(frame) = next_sealed(&mut ws, &mut cipher).await {
                         match frame.kind {
                             FrameKind::Open => {
@@ -1490,7 +1507,11 @@ mod tests {
         let (near, far) = tokio::io::duplex(1 << 16);
         let client = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
         let mut relay = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
-        send_frame(&mut relay, Frame::new(FrameKind::Challenge, 0, nonce(5))).await;
+        send_frame(
+            &mut relay,
+            Frame::new(FrameKind::Challenge, 0, challenge(5)),
+        )
+        .await;
         send_frame(&mut relay, Frame::new(FrameKind::AuthOk, 0, Vec::new())).await;
         let link = Link {
             local_port: 0,
@@ -1505,6 +1526,24 @@ mod tests {
         assert!(!tunnel.is_closed());
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(tunnel.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_cannot_take_our_nonce_is_refused() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let client = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+        let mut relay = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        send_frame(&mut relay, Frame::new(FrameKind::Challenge, 0, nonce(5))).await;
+        send_frame(&mut relay, Frame::new(FrameKind::AuthOk, 0, Vec::new())).await;
+        let link = Link {
+            local_port: 0,
+            server: "127.0.0.1:1".parse().unwrap(),
+            reached: Instant::now(),
+            setup: Duration::ZERO,
+        };
+        let refused = finish(client, "tok", "", TlsInfo::default(), link).await;
+        assert!(matches!(refused, Err(TunnelError::Protocol(_))));
     }
 
     #[tokio::test]

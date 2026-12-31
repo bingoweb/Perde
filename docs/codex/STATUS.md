@@ -47,8 +47,8 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.9 — 0.1.11: akış denetimi, erken veri, kalıcı DNS önbelleği, `--hiz` ölçümü
 - [x] [C] 2.10 — 0.1.12: sessiz hatta yedek bağlantı, hemen yeniden deneme
 - [-] 2.4 — Version 0.1.2 release note and docs (superseded: every release since has its own note)
-- [~] [C] 2.11 — 0.1.13: güvenlik taramasında bulunan açıklar; CI pending
-- [ ] [C] 2.12 — 0.1.14: yeni el sıkışmanın istemci yanı
+- [x] [C] 2.11 — 0.1.13: güvenlik taramasında bulunan açıklar
+- [~] [C] 2.12 — 0.1.14: yeni el sıkışmanın istemci yanı; CI pending
 
 ## User queue
 
@@ -64,6 +64,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-01 — Claude, 2.11 released: 0.1.13 (308cc05; ci, modern, release green; installer test 17/17 and relay service smoke ran; healthz 0.1.13, protocol 2). 2.12: client nonce on, live against that relay (elevated): up 1.1 s, 0/6 leaks, clean exit.
 - 2026-12-31 — Claude, 2.11 (0.1.13): admin-only Program Files install, unsafe logon task removed, state/update/settings copy in the program folder, relay accepts the client nonce and caps messages, systemd sandbox, deploy before publish with service and installer checks (ADR-0012). Gate `Hepsi geçti.`, Linux clippy clean; independent review twice, findings fixed.
   Live (user approved, elevated, portable copy against the 0.1.12 relay): up in 1.3 s, planted stop.flag + kill: 0/6 leaks, manual off/on and exit clean, task and firewall unchanged. Not tried here: a real Setup run (the pipeline does it).
 - 2026-12-31 — Claude, 2.10 released: 0.1.12 (5766da9, release run green, asset digests match, healthz 0.1.12). `--hiz` after release: connect 434 ms, again ~307 ms; web 71 ms idle, 246/233 ms under download/upload. Perde-canli removed; the PC still runs the installed older version.

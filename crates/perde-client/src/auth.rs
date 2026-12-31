@@ -5,6 +5,18 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Length of the relay's challenge and of the client's own nonce.
+pub const NONCE_LEN: usize = 32;
+
+/// A nonce nobody can predict.
+#[must_use]
+pub fn new_nonce() -> [u8; NONCE_LEN] {
+    use rand::Rng;
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce);
+    nonce
+}
+
 /// Compute the client proof: HMAC-SHA256 with the token as key and the nonce as message.
 #[must_use]
 pub fn proof(token: &str, nonce: &[u8]) -> Vec<u8> {
