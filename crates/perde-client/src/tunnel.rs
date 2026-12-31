@@ -26,8 +26,25 @@ pub const STREAM_BUFFER_FRAMES: usize = 1024;
 /// Transfer frames waiting for the way to the relay.
 const BULK_QUEUE: usize = 4;
 
-/// Timeout for connecting and for the tunnel handshake.
+/// Timeout for reaching the relay and for handing a frame to the network.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout for each step of the handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Pause before the next address is tried beside the ones still pending.
+const NEXT_ADDRESS: Duration = Duration::from_millis(300);
+/// The same once every address has been tried. A network that comes back is met by
+/// a fresh attempt instead of the slow repeats of an old one.
+const NEXT_ROUND: Duration = Duration::from_secs(1);
+
+/// Silence after which the relay is asked for a sign of life while traffic flows.
+const PROBE_BUSY: Duration = Duration::from_millis(600);
+/// The same for an idle tunnel, and how recent traffic makes it a busy one.
+const PROBE_IDLE: Duration = Duration::from_secs(5);
+const BUSY_FOR: Duration = Duration::from_secs(10);
+/// A tunnel that stays silent this long is given up.
+const DEAD_AFTER: Duration = Duration::from_secs(20);
 
 /// Timeout for opening a stream through the relay.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -287,7 +304,173 @@ pub fn build_tls_config() -> Result<rustls::ClientConfig, TunnelError> {
     Ok(config)
 }
 
-enum Command {
+/// Signs of life of one tunnel, in milliseconds since it was made (0 = never).
+struct Pulse {
+    start: Instant,
+    heard: AtomicU64,
+    traffic: AtomicU64,
+    asked: AtomicU64,
+    /// Start of a write that has not finished yet.
+    writing: AtomicU64,
+}
+
+impl Pulse {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            heard: AtomicU64::new(1),
+            traffic: AtomicU64::new(1),
+            asked: AtomicU64::new(0),
+            writing: AtomicU64::new(0),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64 + 1
+    }
+
+    fn mark(&self, field: &AtomicU64) {
+        field.store(self.now(), Ordering::Relaxed);
+    }
+
+    fn since(&self, at: u64) -> Duration {
+        Duration::from_millis(self.now().saturating_sub(at))
+    }
+
+    /// True when the relay should be asked for a sign of life now.
+    fn probe_due(&self) -> bool {
+        let heard = self.heard.load(Ordering::Relaxed);
+        let limit = if self.since(self.traffic.load(Ordering::Relaxed)) < BUSY_FOR {
+            PROBE_BUSY
+        } else {
+            PROBE_IDLE
+        };
+        self.asked.load(Ordering::Relaxed) <= heard && self.since(heard) >= limit
+    }
+
+    /// How long the relay has owed an answer.
+    fn unanswered(&self) -> Duration {
+        let heard = self.heard.load(Ordering::Relaxed);
+        let asked = self.asked.load(Ordering::Relaxed);
+        let writing = self.writing.load(Ordering::Relaxed);
+        if asked > heard {
+            self.since(asked)
+        } else if writing > 0 {
+            // A write the network does not take keeps the question from leaving.
+            self.since(writing.max(heard))
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
+/// Addresses the relay was last reached at. Using them saves the lookup after a
+/// lost connection; the TLS certificate still proves who answers.
+static KNOWN: Mutex<Option<(String, Vec<std::net::IpAddr>)>> = Mutex::new(None);
+
+fn known_addresses(host: &str) -> Vec<std::net::IpAddr> {
+    let known = KNOWN.lock().expect("known addresses lock");
+    match &*known {
+        Some((name, ips)) if name == host => ips.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn remember_address(host: &str, ip: std::net::IpAddr) {
+    let mut ips = known_addresses(host);
+    ips.retain(|other| *other != ip);
+    ips.insert(0, ip);
+    ips.truncate(4);
+    *KNOWN.lock().expect("known addresses lock") = Some((host.to_owned(), ips));
+}
+
+/// Reach the relay: known addresses at once, looked up ones (`resolve`) when those
+/// do not answer. Attempts overlap, and the first connection wins.
+async fn dial(
+    known: Vec<std::net::IpAddr>,
+    resolve: impl Future<Output = Vec<std::net::IpAddr>>,
+    port: u16,
+) -> Result<TcpStream, TunnelError> {
+    let mut resolve = std::pin::pin!(resolve);
+    let mut resolved = known.is_empty();
+    let mut addresses = if resolved {
+        resolve.as_mut().await
+    } else {
+        known
+    };
+    if addresses.is_empty() {
+        return Err(TunnelError::Unresolved);
+    }
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    let mut next_at = tokio::time::Instant::now();
+    let mut tried = 0;
+    let mut failed = std::collections::HashSet::new();
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut last = TunnelError::Timeout("connect");
+    loop {
+        tokio::select! {
+            Some(result) = attempts.join_next(), if !attempts.is_empty() => match result {
+                Ok((_, Ok(stream))) => return Ok(stream),
+                Ok((ip, Err(err))) => {
+                    last = TunnelError::Io(err);
+                    failed.insert(ip);
+                }
+                Err(_) => {}
+            },
+            () = tokio::time::sleep_until(next_at) => {
+                let ip = addresses[tried % addresses.len()];
+                attempts.spawn(async move { (ip, TcpStream::connect((ip, port)).await) });
+                tried += 1;
+                let first_round = tried <= addresses.len();
+                next_at += if first_round { NEXT_ADDRESS } else { NEXT_ROUND };
+            }
+            // Only when the known addresses failed or were given their time.
+            found = &mut resolve, if !resolved
+                && (!failed.is_empty() || tried > addresses.len()) => {
+                resolved = true;
+                if !found.is_empty() {
+                    addresses = found;
+                    tried = 0;
+                    failed.clear();
+                    next_at = tokio::time::Instant::now();
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => return Err(last),
+        }
+        if resolved && addresses.iter().all(|ip| failed.contains(ip)) {
+            return Err(last);
+        }
+    }
+}
+
+/// A tunnel without a network, and the commands it would have sent.
+#[cfg(test)]
+pub(crate) fn idle_tunnel(queue: usize) -> (Tunnel, mpsc::Receiver<Command>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(queue);
+    let tunnel = Tunnel {
+        urgent_tx: cmd_tx.clone(),
+        cmd_tx,
+        streams: Arc::default(),
+        open_waiters: Arc::default(),
+        dns_waiters: Arc::default(),
+        counters: Arc::new(Counters::new()),
+        next_id: AtomicU32::new(1),
+        closed: Arc::new(AtomicBool::new(false)),
+        early_data: false,
+        endpoint: String::new(),
+        tls: TlsInfo::default(),
+        link: Link {
+            local_port: 0,
+            server: "127.0.0.1:1".parse().unwrap(),
+            reached: Instant::now(),
+            setup: Duration::ZERO,
+        },
+        pulse: Arc::new(Pulse::new()),
+    };
+    (tunnel, cmd_rx)
+}
+
+pub(crate) enum Command {
     Frame(Frame),
     Ping,
     Shutdown,
@@ -312,33 +495,52 @@ pub struct Tunnel {
     early_data: bool,
     endpoint: String,
     tls: TlsInfo,
+    link: Link,
+    pulse: Arc<Pulse>,
+}
+
+/// The network connection a tunnel runs over.
+#[derive(Debug, Clone, Copy)]
+struct Link {
     local_port: u16,
+    server: std::net::SocketAddr,
+    /// When the relay had been reached, and how long the handshake took from there.
+    reached: Instant,
+    setup: Duration,
 }
 
 impl Tunnel {
     /// Connect to the relay at `url` and authenticate with `token`.
     pub async fn connect(url: &str, token: &str) -> Result<Self, TunnelError> {
+        let (_, host, port, _) = parse_url(url)?;
+        // The relay is looked up over DoH, so its name never goes to the local ISP
+        // resolver.
+        let tcp = dial(known_addresses(&host), resolve_relay_host(&host), port).await?;
+        let tunnel = Self::establish(tcp, url, token).await?;
+        remember_address(&host, tunnel.server().ip());
+        Ok(tunnel)
+    }
+
+    /// Connect once more from a socket of the caller's choice, to an address that
+    /// has worked before.
+    pub async fn connect_from(
+        socket: tokio::net::TcpSocket,
+        server: std::net::SocketAddr,
+        url: &str,
+        token: &str,
+    ) -> Result<Self, TunnelError> {
+        let tcp = socket.connect(server).await?;
+        Self::establish(tcp, url, token).await
+    }
+
+    async fn establish(tcp: TcpStream, url: &str, token: &str) -> Result<Self, TunnelError> {
         let (uses_tls, host, port, path) = parse_url(url)?;
-        // Resolve the relay over DoH by IP first so the first name lookup of the
-        // session does not go to the local ISP resolver.
-        let addresses = resolve_relay_host(&host).await;
-        if addresses.is_empty() {
-            return Err(TunnelError::Unresolved);
-        }
-        let mut last_error = None;
-        let mut connected = None;
-        for ip in addresses {
-            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, port))).await {
-                Ok(Ok(stream)) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Ok(Err(err)) => last_error = Some(TunnelError::Io(err)),
-                Err(_) => last_error = Some(TunnelError::Timeout("connect")),
-            }
-        }
-        let tcp = connected.ok_or_else(|| last_error.unwrap_or(TunnelError::Timeout("connect")))?;
-        let local_port = tcp.local_addr().map_or(0, |addr| addr.port());
+        let link = Link {
+            local_port: tcp.local_addr()?.port(),
+            server: tcp.peer_addr()?,
+            reached: Instant::now(),
+            setup: Duration::ZERO,
+        };
         let _ = tcp.set_nodelay(true);
         if uses_tls {
             let config = build_tls_config()?;
@@ -348,7 +550,7 @@ impl Tunnel {
             // Fragment only the ClientHello: wrap the TCP stream before TLS.
             let fragmented = FragmentStream::new(tcp);
             let tls_stream =
-                tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, fragmented))
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, fragmented))
                     .await
                     .map_err(|_| TunnelError::Timeout("tls"))?
                     .map_err(|err| TunnelError::Tls(err.to_string()))?;
@@ -375,18 +577,19 @@ impl Tunnel {
                 format!("{host}:{port}")
             };
             let request = format!("wss://{authority}{path}");
-            let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, client_async(request, tls_stream))
-                .await
-                .map_err(|_| TunnelError::Timeout("handshake"))?
-                .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-            finish(ws, token, url, tls, local_port).await
+            let (ws, _) =
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, client_async(request, tls_stream))
+                    .await
+                    .map_err(|_| TunnelError::Timeout("handshake"))?
+                    .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
+            finish(ws, token, url, tls, link).await
         } else {
             let request = format!("ws://{host}:{port}{path}");
-            let (ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, client_async(request, tcp))
+            let (ws, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, client_async(request, tcp))
                 .await
                 .map_err(|_| TunnelError::Timeout("handshake"))?
                 .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-            finish(ws, token, url, TlsInfo::default(), local_port).await
+            finish(ws, token, url, TlsInfo::default(), link).await
         }
     }
 
@@ -409,7 +612,25 @@ impl Tunnel {
     /// otherwise the tunnel would try to carry itself.
     #[must_use]
     pub fn local_port(&self) -> u16 {
-        self.local_port
+        self.link.local_port
+    }
+
+    /// Address the relay was reached at.
+    #[must_use]
+    pub fn server(&self) -> std::net::SocketAddr {
+        self.link.server
+    }
+
+    /// How long the handshake took once the relay had been reached.
+    #[must_use]
+    pub fn setup_time(&self) -> Duration {
+        self.link.setup
+    }
+
+    /// How long the relay has owed a sign of life; zero while it answers.
+    #[must_use]
+    pub fn unanswered(&self) -> Duration {
+        self.pulse.unanswered()
     }
 
     /// Diagnostic line for `--tani`: endpoint, TLS version and cipher, frame counters
@@ -740,12 +961,12 @@ async fn finish<S>(
     token: &str,
     endpoint: &str,
     tls: TlsInfo,
-    local_port: u16,
+    mut link: Link,
 ) -> Result<Tunnel, TunnelError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let challenge = recv_frame(&mut ws, CONNECT_TIMEOUT, "handshake").await?;
+    let challenge = recv_frame(&mut ws, HANDSHAKE_TIMEOUT, "handshake").await?;
     if challenge.kind != FrameKind::Challenge || challenge.stream_id != 0 {
         return Err(TunnelError::Protocol("expected Challenge".to_owned()));
     }
@@ -756,7 +977,7 @@ where
     ws.send(Message::Binary(auth_frame.into()))
         .await
         .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-    let reply = recv_frame(&mut ws, CONNECT_TIMEOUT, "handshake").await?;
+    let reply = recv_frame(&mut ws, HANDSHAKE_TIMEOUT, "handshake").await?;
     let early_data = reply.payload.first() == Some(&perde_core::FEATURES);
     match reply.kind {
         FrameKind::AuthOk => {}
@@ -764,7 +985,10 @@ where
         other => return Err(TunnelError::Protocol(format!("unexpected {other:?}"))),
     }
 
+    link.setup = link.reached.elapsed();
     let counters = Arc::new(Counters::new());
+    let pulse = Arc::new(Pulse::new());
+    let (writer_pulse, reader_pulse) = (Arc::clone(&pulse), Arc::clone(&pulse));
     let closed = Arc::new(AtomicBool::new(false));
     let writer_closed = Arc::clone(&closed);
     let (mut sink, mut source) = ws.split();
@@ -787,8 +1011,8 @@ where
     let mut writer_cipher = SessionCipher::client(token, &challenge.payload);
 
     tokio::spawn(async move {
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
-        heartbeat.tick().await;
+        let mut heartbeat = tokio::time::interval(Duration::from_millis(100));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut held = None;
         loop {
             if writer_closed.load(Ordering::Acquire) {
@@ -805,7 +1029,12 @@ where
             } else {
                 tokio::select! {
                     biased;
-                    _ = heartbeat.tick() => Command::Ping,
+                    _ = heartbeat.tick() => {
+                        if !writer_pulse.probe_due() {
+                            continue;
+                        }
+                        Command::Ping
+                    }
                     Some(urgent) = urgent_rx.recv() => urgent,
                     Some(command) = cmd_rx.recv(), if may_send => {
                         // Its Open may have been queued a moment ago and has to
@@ -827,18 +1056,22 @@ where
                     let Ok(bytes) = writer_cipher.seal(&frame) else {
                         continue;
                     };
+                    writer_pulse.mark(&writer_pulse.traffic);
                     Message::Binary(bytes.into())
                 }
-                Command::Ping => Message::Ping(Default::default()),
+                Command::Ping => {
+                    writer_pulse.mark(&writer_pulse.asked);
+                    Message::Ping(Default::default())
+                }
                 Command::Shutdown => {
                     let _ = sink.close().await;
                     break;
                 }
             };
-            if !matches!(
-                tokio::time::timeout(CONNECT_TIMEOUT, sink.send(message)).await,
-                Ok(Ok(()))
-            ) {
+            writer_pulse.mark(&writer_pulse.writing);
+            let sent = tokio::time::timeout(CONNECT_TIMEOUT, sink.send(message)).await;
+            writer_pulse.writing.store(0, Ordering::Relaxed);
+            if !matches!(sent, Ok(Ok(()))) {
                 break;
             }
         }
@@ -859,15 +1092,15 @@ where
     let mut reader_cipher = SessionCipher::client(token, &challenge.payload);
     tokio::spawn(async move {
         let (streams, open_waiters, dns_waiters, closed, counters) = reader;
-        while let Ok(Some(message)) =
-            tokio::time::timeout(Duration::from_secs(65), source.next()).await
-        {
+        while let Ok(Some(message)) = tokio::time::timeout(DEAD_AFTER, source.next()).await {
             let Ok(message) = message else {
                 break;
             };
+            reader_pulse.mark(&reader_pulse.heard);
             let Message::Binary(bytes) = message else {
                 continue;
             };
+            reader_pulse.mark(&reader_pulse.traffic);
             let Ok(frame) = reader_cipher.open(&bytes) else {
                 break;
             };
@@ -965,7 +1198,8 @@ where
         early_data,
         endpoint: endpoint.to_owned(),
         tls,
-        local_port,
+        link,
+        pulse,
     })
 }
 
@@ -990,6 +1224,69 @@ mod tests {
         assert!(rx.recv().await.is_none());
     }
     use super::*;
+
+    #[tokio::test]
+    async fn known_addresses_save_the_lookup_and_stale_ones_do_not_block() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let here: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        // Nothing listens at the second address of this machine.
+        let stale: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+        let unused = async { panic!("looked up although the known address works") };
+        let started = Instant::now();
+        dial(vec![here], unused, port).await.unwrap();
+        dial(vec![stale], async { vec![here] }, port).await.unwrap();
+        dial(vec![], async { vec![stale, here] }, port)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let none = dial(vec![stale], async { vec![stale] }, port).await;
+        assert!(matches!(none, Err(TunnelError::Io(_))));
+        let unknown = dial(vec![], async { vec![] }, port).await;
+        assert!(matches!(unknown, Err(TunnelError::Unresolved)));
+    }
+
+    #[test]
+    fn the_last_working_address_comes_first_and_belongs_to_one_host() {
+        let ip = |last: u8| std::net::IpAddr::from([192, 0, 2, last]);
+        for last in [1, 2, 1] {
+            remember_address("relay.example", ip(last));
+        }
+        assert_eq!(known_addresses("relay.example"), [ip(1), ip(2)]);
+        assert!(known_addresses("other.example").is_empty());
+    }
+
+    #[test]
+    fn silence_is_asked_about_and_measured_from_the_question() {
+        let mut pulse = Pulse::new();
+        pulse.start -= Duration::from_secs(60);
+        let set = |field: &AtomicU64, ago: u64| {
+            field.store(pulse.now() - ago, Ordering::Relaxed);
+        };
+        // Idle: a short silence is normal.
+        set(&pulse.traffic, 30_000);
+        set(&pulse.heard, 2_000);
+        assert!(!pulse.probe_due());
+        set(&pulse.heard, 6_000);
+        assert!(pulse.probe_due());
+        assert_eq!(pulse.unanswered(), Duration::ZERO);
+        // Busy: asked soon, but only once.
+        set(&pulse.traffic, 100);
+        set(&pulse.heard, 800);
+        assert!(pulse.probe_due());
+        set(&pulse.asked, 500);
+        assert!(!pulse.probe_due());
+        assert!(pulse.unanswered() >= Duration::from_millis(500));
+        assert!(pulse.unanswered() < Duration::from_millis(700));
+        set(&pulse.heard, 0);
+        assert_eq!(pulse.unanswered(), Duration::ZERO);
+        // A stuck write counts too, but not from before the last answer.
+        set(&pulse.asked, 4_000);
+        set(&pulse.writing, 3_000);
+        set(&pulse.heard, 2_000);
+        assert!(pulse.unanswered() < Duration::from_millis(2_200));
+        assert!(pulse.unanswered() >= Duration::from_millis(2_000));
+    }
 
     #[tokio::test]
     async fn an_unreachable_dns_service_costs_no_time() {
@@ -1186,26 +1483,37 @@ mod tests {
         assert_eq!(received, total);
     }
 
+    /// The relay side takes the handshake, then never answers again.
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_that_stays_silent_is_given_up() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let client = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+        let mut relay = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        send_frame(&mut relay, Frame::new(FrameKind::Challenge, 0, nonce(5))).await;
+        send_frame(&mut relay, Frame::new(FrameKind::AuthOk, 0, Vec::new())).await;
+        let link = Link {
+            local_port: 0,
+            server: "127.0.0.1:1".parse().unwrap(),
+            reached: Instant::now(),
+            setup: Duration::ZERO,
+        };
+        let tunnel = finish(client, "tok", "", TlsInfo::default(), link)
+            .await
+            .unwrap();
+        tokio::time::sleep(DEAD_AFTER - Duration::from_secs(1)).await;
+        assert!(!tunnel.is_closed());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(tunnel.is_closed());
+    }
+
     #[tokio::test]
     async fn dns_waits_for_a_busy_send_queue() {
-        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
-        cmd_tx
+        let (tunnel, mut cmd_rx) = idle_tunnel(1);
+        tunnel
+            .cmd_tx
             .try_send(Command::Frame(Frame::new(FrameKind::Pad, 0, Vec::new())))
             .unwrap();
-        let tunnel = Tunnel {
-            urgent_tx: cmd_tx.clone(),
-            cmd_tx,
-            streams: Arc::default(),
-            open_waiters: Arc::default(),
-            dns_waiters: Arc::default(),
-            counters: Arc::new(Counters::new()),
-            next_id: AtomicU32::new(1),
-            closed: Arc::new(AtomicBool::new(false)),
-            early_data: false,
-            endpoint: String::new(),
-            tls: TlsInfo::default(),
-            local_port: 0,
-        };
         let answer = async {
             cmd_rx.recv().await.unwrap();
             let Some(Command::Frame(frame)) = cmd_rx.recv().await else {

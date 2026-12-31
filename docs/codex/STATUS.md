@@ -45,6 +45,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.7 — 0.1.9: bağlantı, tepsi, kill switch ve kurulum düzeltmeleri
 - [x] [C] 2.8 — 0.1.10: Windows Filtre Platformu ile kill switch, donmayan pencere, program simgesi
 - [x] [C] 2.9 — 0.1.11: akış denetimi, erken veri, kalıcı DNS önbelleği, `--hiz` ölçümü
+- [x] [C] 2.10 — 0.1.12: sessiz hatta yedek bağlantı, hemen yeniden deneme
 - [ ] 2.4 — Version 0.1.2 release note and docs
 
 ## User queue
@@ -61,6 +62,9 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-31 — Claude, 2.10 live (user approved the elevated run): abrupt close back in 0.9 s, dead line (WinDivert drop) 2.2–2.3 s, back 1.0 s after an 8 s outage, 0.5/1 s loss keeps a download, 1.5/2.5 s cuts it, no leak in any step, menu exit clean, UI stall ≤ 62 ms. Found and fixed: the capture stopped before the bridge connections closed, so a waiting download hung 60 s (also in ≤ 0.1.11); now ~2 s (`stopping_the_bridge_closes_waiting_applications`). Not tried: installer, sleep, Wi-Fi change.
+- 2026-12-31 — Claude, 2.10 (0.1.12, not released yet): a lost connection is back within 3 s (ADR-0011). Silence is probed after 0.6 s, a second connection races the old one after 0.9 s more (`standby.rs`), retries wait 0/1/2 s, the relay address is remembered. Simulated line: dead connection replaced after 1.7 s, back 1.5 s after a 6 s outage. The ClientHello gap was 15 ms instead of 1 ms on Windows: live connect 949 → 428 ms, again ~320 ms.
+- Independent review: fix first; all findings fixed (a swap with an unverified block kept no capture, patience never shrank, lookup started too early), swap order pinned by trace tests. Gate `0112-gate-3` green, Linux clippy clean. Not tried: elevated run with the capture layer, sleep, Wi-Fi change.
 - 2026-12-31 — Claude, 2.9 follow-up: 0.1.11 released (84cc739, release run 52992912412 green, asset digests match, healthz 0.1.11). Live `--hiz` before → after: web 140 → 73 ms idle, 3596 → 221 ms during download, 6754 → 231 ms during upload; DNS 67 → 59, 1897 → 190, 4036 → 211 ms; 52.9/13.2 → 52.9/13.6 Mbit/s. Every target of `docs/HIZ-PLANI.md` for this version met. Not tried: 0.1.11 with the capture layer (elevated run), the installer, a real Wi-Fi line.
 - 2026-12-31 — Claude, 2.9 (0.1.11, user request: best possible speed and latency): `--hiz` measured 140 ms per small request idle, 3.6 s during a download and 6.8 s during an upload; cause: megabytes queued in both peers and on the line. `perde-core/src/flow.rs` limits the data on the way by reports (new frame kind 0x0D, negotiated through the AuthOk byte), urgent frames overtake transfers, data leaves before OpenOk (ADR-0010). DNS cache outlives a connection, keeps negative and EDNS answers, merges and refreshes; the relay asks a lost DNS packet again. Unknown options are refused. Dropped from the plan: relay name cache (targets arrive as addresses).
 - Simulated line (52.8/13.2 Mbit/s, 70 ms): small request 4586 → 188 ms during download, 8101 → 238 ms during upload, 141 → 79 ms idle, same throughput, also with 120 ms jitter. New client against the live 0.1.10 relay works. Live figures after the release: `docs/HIZ-PLANI.md`.

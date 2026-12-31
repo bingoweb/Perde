@@ -67,7 +67,11 @@ async fn slow_line(relay: SocketAddr, delay: Duration, rate: f64) -> SocketAddr 
 }
 
 /// The bridge as the capture layer uses it, with one application connection.
-async fn application(tunnel: Arc<Tunnel>, target: u16, health: Arc<TrafficHealth>) -> TcpStream {
+async fn application(
+    tunnel: Arc<Tunnel>,
+    target: u16,
+    health: Arc<TrafficHealth>,
+) -> (TcpStream, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bridge = listener.local_addr().unwrap();
     let ports = Arc::new(PortMap::for_port(bridge.port()));
@@ -78,7 +82,7 @@ async fn application(tunnel: Arc<Tunnel>, target: u16, health: Arc<TrafficHealth
         port: target,
     };
     ports.register(socket.local_addr().unwrap(), target);
-    tokio::spawn(async move {
+    let bridge_task = tokio::spawn(async move {
         // The DNS side stays open for as long as the bridge runs.
         let (_dns, dns_rx) = mpsc::channel(1);
         let (inject, _replies) = mpsc::channel(1);
@@ -93,7 +97,7 @@ async fn application(tunnel: Arc<Tunnel>, target: u16, health: Arc<TrafficHealth
         )
         .await;
     });
-    socket.connect(bridge).await.unwrap()
+    (socket.connect(bridge).await.unwrap(), bridge_task)
 }
 
 /// The target answers only after the whole upload, so nothing but the upload itself
@@ -116,7 +120,8 @@ async fn an_upload_that_starts_before_the_target_is_reached_goes_on() {
     let addr = slow_line(relay, Duration::from_millis(50), 50e6).await;
     let tunnel = Tunnel::connect(&format!("ws://{addr}/tunnel"), "tok").await;
     let health = Arc::new(TrafficHealth::new());
-    let mut app = application(Arc::new(tunnel.unwrap()), port, Arc::clone(&health)).await;
+    let (mut app, _bridge) =
+        application(Arc::new(tunnel.unwrap()), port, Arc::clone(&health)).await;
     let upload = async {
         app.write_all(&vec![7; SIZE]).await.unwrap();
         app.shutdown().await.unwrap();
@@ -127,13 +132,30 @@ async fn an_upload_that_starts_before_the_target_is_reached_goes_on() {
     assert_eq!(health.snapshot().tcp_errors, 0);
 }
 
+/// An application that only waits for data has to notice that the tunnel is gone.
+#[tokio::test]
+async fn stopping_the_bridge_closes_waiting_applications() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let relay = start_relay("tok", "127.0.0.1:1".parse().unwrap(), port).await;
+    let tunnel = Tunnel::connect(&format!("ws://{relay}/tunnel"), "tok").await;
+    let tunnel = Arc::new(tunnel.unwrap());
+    let (mut app, bridge) = application(tunnel, port, Arc::default()).await;
+    app.write_all(b"hello").await.unwrap();
+    let (mut target, _) = silent.accept().await.unwrap();
+    assert_eq!(target.read(&mut [0; 8]).await.unwrap(), 5);
+    bridge.abort();
+    let ended = tokio::time::timeout(Duration::from_millis(200), app.read(&mut [0; 8])).await;
+    assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+}
+
 #[tokio::test]
 async fn a_refused_connection_is_an_error_and_never_a_success() {
     let relay = start_relay("tok", "127.0.0.1:1".parse().unwrap(), 1).await;
     let tunnel = Tunnel::connect(&format!("ws://{relay}/tunnel"), "tok").await;
     let health = Arc::new(TrafficHealth::new());
     // Port 9 is not one the relay allows.
-    let mut app = application(Arc::new(tunnel.unwrap()), 9, Arc::clone(&health)).await;
+    let (mut app, _bridge) = application(Arc::new(tunnel.unwrap()), 9, Arc::clone(&health)).await;
     app.write_all(b"hello").await.unwrap();
     let _ = app.read(&mut [0; 8]).await;
     let seen = health.snapshot();

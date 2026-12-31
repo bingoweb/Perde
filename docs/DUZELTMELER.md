@@ -230,3 +230,38 @@ Sürüm: 0.1.11 (31 Aralık 2026). Yöntem kararı: ADR-0010. Ölçümler: `docs
 - **Etkilenen dosyalar:** `main.rs`
 - **Test sonucu:** Derlenen programla denendi; çıkış kodu 2, pencere açılmadı.
 - **Kalan riskler:** Bilinen yok.
+
+# Perde 0.1.12 düzeltme kaydı
+
+Sürüm: 0.1.12 (31 Aralık 2026). Yöntem kararı: ADR-0011.
+
+## 1. Kopan bağlantı geç geri geliyordu (yüksek)
+
+- **Sorun:** Sunucu bağlantıyı kapatınca Perde en az 5 saniye bekliyordu. Hat sessizce ölürse web 65 saniyeye kadar çalışmıyordu.
+- **Kök neden:** Her denemeden önce sabit 5 saniye bekleniyordu. Sunucudan ses gelmediği ancak 65 saniye sonra kopma sayılıyordu; yoklama da 20 saniyede bir gidiyordu. Yeniden bağlanırken sunucunun adresi her seferinde yeniden soruluyordu.
+- **Yapılan değişiklik:** Sessizlik kısa sürede yoklanır, yanıt gelmezse eski bağlantı kapatılmadan ikincisi kurulur ve önce yanıt veren kullanılır. Kopan bağlantıda ilk deneme hemen yapılır. Sunucunun son çalışan adresi hatırlanır; adresler birbirini beklemeden denenir.
+- **Etkilenen dosyalar:** `standby.rs` (yeni), `tunnel.rs`, `app.rs`, `capture.rs`, `lib.rs`, `speed.rs`
+- **Test sonucu:** Taklit hatta ölen bağlantı 1,7 saniyede yenisiyle değişti. İnternet 6 saniye kesilip geri gelince 1,5 saniyede bağlandı. Veriyi yalnız geciktiren 2,5 saniyelik duraklamada açık bağlantı kopmadı. Bağımsız inceleme, kill switch kuralı uygulanamazsa geçişte trafiğin kısa süre açıkta kaldığını buldu; artık bu durumda yakalama durdurulmuyor. Yakalama filtresi WinDivert'in kendi değerlendiricisiyle sınandı: yalnız sunucuya giden yol açık.
+- **Kalan riskler:** Gerçek uyku ve kablosuz ağ değişimi denenmedi. Paketlerin kaybolduğu 1,5 saniyeden uzun kesintide yeni bağlantı öne geçebilir ve indirmeler kopabilir.
+
+## 2. Her bağlantı kurulurken yarım saniye boşa gidiyordu (orta)
+
+- **Sorun:** Sunucuya bağlanmak 750–950 ms sürüyordu.
+- **Kök neden:** İlk paket 32 küçük parçaya bölünür ve parçalar arasında 1 ms beklenir. Kullanılan zamanlayıcı Windows'ta en az 15 ms beklettiği için toplam yarım saniyeye çıkıyordu.
+- **Yapılan değişiklik:** Bekleme gerçekten 1 ms sürüyor. Parçaların boyu ve sayısı aynı.
+- **Etkilenen dosyalar:** `wire.rs`
+- **Test sonucu:** Gerçek sunucuda ilk bağlantı 388–404 ms, yeniden bağlanma 301–331 ms.
+- **Kalan riskler:** Bilinen yok.
+
+## 3. Bağlantı kopunca indirmeler takılı kalıyordu (yüksek)
+
+- **Sorun:** Tünel değiştiğinde ya da koptuğunda veri bekleyen uygulama bunu duymuyor, kendi süresi dolana kadar bekliyordu (canlı denemede 60 saniye).
+- **Kök neden:** Trafik yakalama, uygulama bağlantıları kapanmadan durduruluyordu; kapanış paketleri uygulamaya ulaşamıyordu. 0.1.11 ve öncesinde de böyleydi.
+- **Yapılan değişiklik:** Önce köprüdeki bağlantılar kapatılır, kapanış paketleri geçtikten sonra yakalama durur.
+- **Etkilenen dosyalar:** `app.rs`
+- **Test sonucu:** Canlı denemede indirme kopmayı yaklaşık 2 saniyede öğrendi. Pencere en çok 62 ms bekledi.
+- **Kalan riskler:** Bilinen yok.
+
+## 0.1.12 canlı denemesi (31 Aralık 2026, yönetici yetkisiyle)
+
+Gerçek hatta, paketler WinDivert ile düşürülerek: aniden kapanan bağlantı 0,9 saniyede, ölen hat 2,2–2,3 saniyede yenilendi; 8 saniyelik internet kesintisinde hat geri geldikten 1 saniye sonra bağlandı. 0,5 ve 1 saniyelik kayıpta indirme sürdü, 1,5 ve 2,5 saniyelikte koptu. Hiçbir adımda sızıntı yok. Menüden çıkış temiz.

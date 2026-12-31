@@ -26,7 +26,7 @@ socket2.workspace = true
 [dev-dependencies]
 perde-relay = { path = "../perde-relay" }
 axum = { workspace = true, features = ["ws"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "test-util", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windivert-sys.workspace = true

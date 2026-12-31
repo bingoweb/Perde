@@ -11,6 +11,7 @@ pub mod health;
 pub mod killswitch;
 pub mod model;
 pub mod speed;
+pub mod standby;
 pub mod text;
 pub mod tunnel;
 pub mod update;
@@ -155,7 +156,10 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
         let health = std::sync::Arc::new(crate::health::TrafficHealth::new());
         let mut capture = match crate::capture::Capture::start(
             bridge_port,
-            tunnel.local_port(),
+            crate::capture::OwnLinks {
+                tunnel_port: tunnel.local_port(),
+                standby: None,
+            },
             std::sync::Arc::clone(&ports),
             dns_tx,
             inject_rx,

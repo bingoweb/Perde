@@ -136,6 +136,16 @@ async fn run(url: &str, token: &str) -> Result<(), TunnelError> {
         started.elapsed().as_millis(),
         tunnel.early_data()
     );
+    // What a lost connection costs once it has been noticed: the address is known.
+    for _ in 0..3 {
+        let started = Instant::now();
+        let again = Tunnel::connect(url, token).await;
+        println!(
+            "connect again: {}ms ok={}",
+            started.elapsed().as_millis(),
+            again.is_ok()
+        );
+    }
     measure("web direct", || direct(small)).await;
     measure("web tunnel", || tunnelled(&tunnel, small)).await;
     measure("dns tunnel", || dns(&tunnel)).await;

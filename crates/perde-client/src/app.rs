@@ -3,19 +3,37 @@
 
 use crate::autostart;
 use crate::bridge::{self, PortMap};
-use crate::capture::Capture;
+use crate::capture::{Capture, OwnLinks};
 use crate::config::Config;
 use crate::health::TrafficHealth;
 use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
+use crate::standby::{self, Standby};
 use crate::tunnel::{Tunnel, TunnelError};
 use crate::watchdog;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-/// Delay between automatic connection attempts after a failure.
+/// Delay between attempts to put the firewall back after a disconnect.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A connection that held this long was a working one.
+const STABLE_AFTER: Duration = Duration::from_secs(10);
+
+/// Time for the connections of applications to close before the capture stops.
+const CLOSING: Duration = Duration::from_millis(200);
+
+/// A line that needed no replacement for this long is a steady one.
+const STEADY_AFTER: Duration = Duration::from_secs(60);
+
+/// Delay before the next connection attempt, counted from the start of the last one:
+/// none after a working connection was lost, then short, so that a network that
+/// comes back is used within seconds.
+#[must_use]
+pub fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(u64::from(failures.min(2)))
+}
 
 /// Result sent from the background connection task to the UI thread.
 pub enum AppEvent {
@@ -94,11 +112,12 @@ pub fn retry_due(
     state: ConnectionState,
     wants_connected: bool,
     config_complete: bool,
+    delay: Duration,
 ) -> bool {
     wants_connected
         && config_complete
         && state == ConnectionState::Error
-        && last_attempt.is_some_and(|at| now.saturating_duration_since(at) >= RETRY_INTERVAL)
+        && last_attempt.is_some_and(|at| now.saturating_duration_since(at) >= delay)
 }
 
 /// UI-independent application state.
@@ -114,6 +133,11 @@ pub struct App {
     wants_connected: bool,
     last_attempt: Option<Instant>,
     last_error: Option<String>,
+    /// Attempts since a connection last held.
+    failures: u32,
+    connected_at: Option<Instant>,
+    /// Silence the next tunnel is allowed before it gets a rival.
+    patience: Duration,
     traffic: Option<Traffic>,
 }
 
@@ -122,6 +146,8 @@ struct Traffic {
     capture: Capture,
     bridge: tokio::task::JoinHandle<()>,
     health: Arc<TrafficHealth>,
+    /// Missing only when no local port was left for it.
+    standby: Option<Standby>,
 }
 
 impl App {
@@ -144,6 +170,9 @@ impl App {
             last_attempt: None,
             last_error: None,
             dns_cache: Arc::default(),
+            failures: 0,
+            connected_at: None,
+            patience: standby::PATIENCE,
             traffic: None,
         }
     }
@@ -272,6 +301,7 @@ impl App {
     /// Start connecting with the saved configuration; ignored while busy.
     pub fn connect(&mut self) {
         self.wants_connected = true;
+        self.failures = 0;
         self.attempt_connect();
     }
 
@@ -292,11 +322,13 @@ impl App {
         self.last_error = None;
         self.last_attempt = Some(Instant::now());
         self.sync_kill_switch();
-        self.drop_link();
+        // While the block is not in place, a capture that still runs is what keeps
+        // web traffic from leaving outside the tunnel.
         if !self.kill_switch.verified() {
-            self.model.apply(Event::Failed);
+            self.fail_attempt();
             return;
         }
+        self.drop_link();
         // A new receiver isolates the current attempt from delayed previous results.
         let (tx, rx) = channel();
         self.rx = rx;
@@ -314,6 +346,55 @@ impl App {
         });
     }
 
+    /// Note a failed attempt; the retry loop makes the next one.
+    fn fail_attempt(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        self.model.apply(Event::Failed);
+    }
+
+    /// Carry web and DNS traffic through a tunnel that was just made.
+    fn adopt(&mut self, tunnel: Arc<Tunnel>) {
+        match self.start_traffic(Arc::clone(&tunnel)) {
+            Ok(()) => {
+                self.tunnel = Some(tunnel);
+                self.connected_at = Some(Instant::now());
+                self.model.apply(Event::Connected);
+                self.sync_kill_switch();
+            }
+            Err(err) => {
+                tunnel.close();
+                self.last_error = Some(err.user_message());
+                self.fail_attempt();
+                self.sync_kill_switch();
+            }
+        }
+    }
+
+    /// Replace a silent tunnel by its successor. The capture restarts, so the kill
+    /// switch blocks in between, as after any lost connection.
+    fn replace_tunnel(&mut self, successor: Arc<Tunnel>) {
+        self.model.apply(Event::Failed);
+        self.model.apply(Event::ConnectRequested);
+        self.sync_kill_switch();
+        self.last_attempt = Some(Instant::now());
+        if !self.kill_switch.verified() {
+            successor.close();
+            self.fail_attempt();
+            return;
+        }
+        // A line that keeps dying soon after a change gets more time to recover.
+        let young = self
+            .connected_at
+            .is_none_or(|at| at.elapsed() < STEADY_AFTER);
+        self.patience = if young {
+            standby::more_patience(self.patience)
+        } else {
+            standby::PATIENCE
+        };
+        self.drop_link();
+        self.adopt(successor);
+    }
+
     /// Close the tunnel and return to the disconnected state.
     pub fn disconnect(&mut self) {
         self.wants_connected = false;
@@ -327,6 +408,8 @@ impl App {
     fn drop_link(&mut self) {
         self.stop_traffic();
         if let Some(tunnel) = self.tunnel.take() {
+            #[cfg(test)]
+            crate::trace::note("drop");
             tunnel.close();
         }
     }
@@ -359,21 +442,8 @@ impl App {
             match event {
                 AppEvent::Connected(tunnel) => {
                     if self.model.state() == ConnectionState::Connecting {
-                        match self.start_traffic(Arc::clone(&tunnel)) {
-                            Ok(()) => {
-                                self.tunnel = Some(tunnel);
-                                self.model.apply(Event::Connected);
-                                self.sync_kill_switch();
-                                changed = true;
-                            }
-                            Err(err) => {
-                                tunnel.close();
-                                self.last_error = Some(err.user_message());
-                                self.model.apply(Event::Failed);
-                                self.sync_kill_switch();
-                                changed = true;
-                            }
-                        }
+                        self.adopt(tunnel);
+                        changed = true;
                     } else {
                         tunnel.close();
                     }
@@ -382,12 +452,21 @@ impl App {
                     if self.model.state() == ConnectionState::Connecting {
                         self.stop_traffic();
                         self.last_error = Some(message);
-                        self.model.apply(Event::Failed);
+                        self.fail_attempt();
                         self.sync_kill_switch();
                         changed = true;
                     }
                 }
             }
+        }
+        let runtime = self.rt().handle().clone();
+        if self.model.state() == ConnectionState::Connected
+            && let (Some(tunnel), Some(traffic)) = (&self.tunnel, &mut self.traffic)
+            && let Some(standby) = &mut traffic.standby
+            && let Some(successor) = standby.poll(tunnel, &runtime)
+        {
+            self.replace_tunnel(successor);
+            changed = true;
         }
         // The relay closed the link (or the network dropped): treat it as a failure
         // so the kill switch applies and the retry loop brings the tunnel back.
@@ -405,11 +484,19 @@ impl App {
                 || !self.kill_switch.verified())
         {
             self.last_attempt = Some(Instant::now());
+            // A connection that keeps breaking right away is not retried in a rush.
+            if self
+                .connected_at
+                .is_some_and(|at| at.elapsed() >= STABLE_AFTER)
+            {
+                self.failures = 0;
+            } else {
+                self.failures = self.failures.saturating_add(1);
+            }
             self.model.apply(Event::Failed);
             self.sync_kill_switch();
-            self.stop_traffic();
-            if let Some(tunnel) = self.tunnel.take() {
-                tunnel.close();
+            if self.kill_switch.verified() {
+                self.drop_link();
             }
             self.last_error = Some(
                 if health_failure.is_some() {
@@ -427,6 +514,7 @@ impl App {
             self.model.state(),
             self.wants_connected,
             self.config_complete(),
+            retry_delay(self.failures),
         ) {
             self.attempt_connect();
             changed = true;
@@ -449,6 +537,11 @@ impl App {
     /// caller, which fails the connection instead of leaking traffic unproxied.
     fn start_traffic(&mut self, tunnel: Arc<Tunnel>) -> Result<(), TrafficError> {
         self.stop_traffic();
+        #[cfg(test)]
+        if crate::trace::active() {
+            crate::trace::note("start");
+            return Ok(());
+        }
         // poll() runs on the UI thread; entering the runtime gives from_std/spawn
         // the reactor context they need.
         let _guard = self.rt().enter();
@@ -458,9 +551,15 @@ impl App {
         let (dns_tx, dns_rx) = tokio::sync::mpsc::channel(128);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::channel(128);
         let health = Arc::new(TrafficHealth::new());
+        let (url, token) = (&self.config.server_url, &self.config.token);
+        let standby = Standby::new(&tunnel, url, token, self.patience).ok();
+        let own = OwnLinks {
+            tunnel_port: tunnel.local_port(),
+            standby: standby.as_ref().map(Standby::link),
+        };
         let capture = Capture::start(
             bridge_port,
-            tunnel.local_port(),
+            own,
             Arc::clone(&ports),
             dns_tx,
             inject_rx,
@@ -486,13 +585,23 @@ impl App {
             capture,
             bridge,
             health,
+            standby,
         });
         Ok(())
     }
 
     fn stop_traffic(&mut self) {
         if let Some(mut traffic) = self.traffic.take() {
+            // Applications learn that their connections are closed only while the
+            // capture still turns the closing packets around. Without them a page or
+            // download that waits for data would wait until its own timeout.
             traffic.bridge.abort();
+            if let Some(runtime) = &self.runtime {
+                runtime.block_on(async {
+                    let _ = tokio::time::timeout(CLOSING, &mut traffic.bridge).await;
+                    tokio::time::sleep(CLOSING / 4).await;
+                });
+            }
             traffic.capture.stop();
         }
     }
@@ -630,61 +739,94 @@ mod tests {
     }
 
     #[test]
-    fn retry_is_due_only_for_failed_wanted_complete_requests_after_five_seconds() {
+    fn retry_is_due_only_for_failed_wanted_complete_requests_after_the_delay() {
+        use ConnectionState::{Connected, Connecting, Disconnected, Error};
         let now = Instant::now();
-        let old = now - RETRY_INTERVAL - Duration::from_millis(1);
-        let fresh = now - Duration::from_secs(1);
-        assert!(retry_due(
-            now,
-            Some(old),
-            ConnectionState::Error,
-            true,
-            true
-        ));
-        assert!(!retry_due(
-            now,
-            Some(fresh),
-            ConnectionState::Error,
-            true,
-            true
-        ));
-        assert!(!retry_due(
-            now,
-            Some(old),
-            ConnectionState::Connected,
-            true,
-            true
-        ));
-        assert!(!retry_due(
-            now,
-            Some(old),
-            ConnectionState::Connecting,
-            true,
-            true
-        ));
-        assert!(!retry_due(
-            now,
-            Some(old),
-            ConnectionState::Disconnected,
-            true,
-            true
-        ));
-        assert!(!retry_due(
-            now,
-            Some(old),
-            ConnectionState::Error,
-            false,
-            true
-        ));
-        assert!(!retry_due(
-            now,
-            Some(old),
-            ConnectionState::Error,
-            true,
-            false
-        ));
-        assert!(!retry_due(now, None, ConnectionState::Error, true, true));
-        assert_eq!(RETRY_INTERVAL, Duration::from_secs(5));
+        let delay = retry_delay(2);
+        let old = Some(now - delay - Duration::from_millis(1));
+        let fresh = Some(now - Duration::from_secs(1));
+        assert!(retry_due(now, old, Error, true, true, delay));
+        assert!(!retry_due(now, fresh, Error, true, true, delay));
+        for state in [Connected, Connecting, Disconnected] {
+            assert!(!retry_due(now, old, state, true, true, delay));
+        }
+        assert!(!retry_due(now, old, Error, false, true, delay));
+        assert!(!retry_due(now, old, Error, true, false, delay));
+        assert!(!retry_due(now, None, Error, true, true, delay));
+        assert_eq!(retry_delay(0), Duration::ZERO);
+        assert_eq!(retry_delay(1), Duration::from_secs(1));
+        assert_eq!(retry_delay(1000), Duration::from_secs(2));
+    }
+
+    /// The tunnel is missing, which is how a lost one looks to `poll`.
+    #[test]
+    fn a_lost_connection_is_blocked_and_retried_at_once() {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        app.connect();
+        app.model.apply(Event::Connected);
+        app.sync_kill_switch();
+        app.connected_at = Some(Instant::now() - STABLE_AFTER);
+        crate::trace::take();
+        assert!(app.poll());
+        assert_eq!(app.state(), ConnectionState::Connecting);
+        assert_eq!(crate::trace::take(), ["wanted", "Block", "wanted"]);
+        // One that breaks right after it was made waits a little.
+        app.model.apply(Event::Connected);
+        app.connected_at = Some(Instant::now());
+        assert!(app.poll());
+        assert_eq!(app.state(), ConnectionState::Error);
+    }
+
+    /// A connected application whose capture is only noted down.
+    fn connected_app() -> App {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        app.connect();
+        app.adopt(Arc::new(crate::tunnel::idle_tunnel(1).0));
+        assert_eq!(app.state(), ConnectionState::Connected);
+        crate::trace::take();
+        app
+    }
+
+    #[test]
+    fn a_replacement_blocks_before_the_capture_changes_and_opens_after() {
+        let mut app = connected_app();
+        app.replace_tunnel(Arc::new(crate::tunnel::idle_tunnel(1).0));
+        assert_eq!(app.state(), ConnectionState::Connected);
+        assert_eq!(
+            crate::trace::take(),
+            ["wanted", "Block", "drop", "start", "wanted", "Tunnel"]
+        );
+        // Replaced soon after it was made: the next one gets more time.
+        assert_eq!(app.patience, standby::more_patience(standby::PATIENCE));
+        app.connected_at = Some(Instant::now() - STEADY_AFTER);
+        app.replace_tunnel(Arc::new(crate::tunnel::idle_tunnel(1).0));
+        assert_eq!(app.patience, standby::PATIENCE);
+    }
+
+    #[test]
+    fn the_capture_stays_while_the_block_is_not_in_place() {
+        let mut app = connected_app();
+        crate::trace::policy_works(false);
+        app.replace_tunnel(Arc::new(crate::tunnel::idle_tunnel(1).0));
+        assert_eq!(app.state(), ConnectionState::Error);
+        app.failures = 0;
+        app.poll();
+        assert_eq!(app.state(), ConnectionState::Error);
+        assert!(!crate::trace::take().contains(&"drop".to_owned()));
+        assert_eq!(app.detail_line(), crate::text::ERROR_POLICY);
+        // The same for a tunnel that is simply lost.
+        let mut app = connected_app();
+        crate::trace::policy_works(false);
+        app.connected_at = Some(Instant::now() - STABLE_AFTER);
+        app.poll();
+        assert!(!crate::trace::take().contains(&"drop".to_owned()));
+        crate::trace::policy_works(true);
+        app.failures = 0;
+        app.poll();
+        assert_eq!(app.state(), ConnectionState::Connecting);
+        assert_eq!(crate::trace::take(), ["wanted", "Block", "drop"]);
     }
 
     #[test]

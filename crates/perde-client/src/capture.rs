@@ -5,21 +5,42 @@
 
 use crate::bridge::{DnsRequest, PortMap, Target, parse_dns_packet, parse_dns_packet_v6};
 use crate::health::TrafficHealth;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 /// WinDivert filter for outbound web and DNS packets.
 pub const FILTER: &str = "outbound and ((tcp and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 53)) or (udp and udp.DstPort == 53))";
 
-/// Outbound filter that never captures the tunnel's own relay connection.
+/// Perde's own connections to the relay, which must not enter the tunnel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnLinks {
+    /// Local port of the tunnel in use (0 = none).
+    pub tunnel_port: u16,
+    /// Local port and relay address of a connection that may replace it.
+    pub standby: Option<(u16, IpAddr)>,
+}
+
+/// Outbound filter that never captures Perde's own relay connections.
 #[must_use]
-pub fn outbound_filter(exclude_local_port: u16) -> String {
-    if exclude_local_port == 0 {
-        FILTER.to_owned()
-    } else {
-        // WinDivert rejects `not (...)` around a field comparison; `!=` works.
-        format!("{FILTER} and (udp or tcp.SrcPort != {exclude_local_port})")
+pub fn outbound_filter(own: OwnLinks) -> String {
+    let mut filter = FILTER.to_owned();
+    // WinDivert rejects `not (...)` around a field comparison; `!=` works.
+    if own.tunnel_port != 0 {
+        filter += &format!(" and (udp or tcp.SrcPort != {})", own.tunnel_port);
     }
+    // The port is not in use all the time, so only the way to the relay is free. A
+    // comparison with an address of the other family is never true.
+    if let Some((port, server)) = own.standby {
+        filter += &match server {
+            IpAddr::V4(ip) => {
+                format!(" and (udp or ipv6 or tcp.SrcPort != {port} or ip.DstAddr != {ip})")
+            }
+            IpAddr::V6(ip) => {
+                format!(" and (udp or ip or tcp.SrcPort != {port} or ipv6.DstAddr != {ip})")
+            }
+        };
+    }
+    filter
 }
 
 /// WinDivert filter for packets coming back to the rewritten connections.
@@ -267,7 +288,7 @@ impl Capture {
     /// Start capturing; packets flow into the port map, the DNS channel and the injector.
     pub fn start(
         bridge_port: u16,
-        exclude_local_port: u16,
+        own: OwnLinks,
         ports: Arc<PortMap>,
         dns_tx: tokio::sync::mpsc::Sender<DnsRequest>,
         inject_rx: tokio::sync::mpsc::Receiver<crate::bridge::Injection>,
@@ -275,26 +296,12 @@ impl Capture {
     ) -> std::io::Result<Self> {
         #[cfg(windows)]
         {
-            let inner = win::WinCapture::start(
-                bridge_port,
-                exclude_local_port,
-                ports,
-                dns_tx,
-                inject_rx,
-                health,
-            )?;
+            let inner = win::WinCapture::start(bridge_port, own, ports, dns_tx, inject_rx, health)?;
             Ok(Self { inner })
         }
         #[cfg(not(windows))]
         {
-            let _ = (
-                bridge_port,
-                exclude_local_port,
-                ports,
-                dns_tx,
-                inject_rx,
-                health,
-            );
+            let _ = (bridge_port, own, ports, dns_tx, inject_rx, health);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "capture is only available on Windows",
@@ -323,8 +330,8 @@ impl Capture {
 #[cfg(windows)]
 mod win {
     use super::{
-        Action, handle_outbound_ipv4, handle_outbound_ipv6, handle_return_ipv4, handle_return_ipv6,
-        return_filter,
+        Action, OwnLinks, handle_outbound_ipv4, handle_outbound_ipv6, handle_return_ipv4,
+        handle_return_ipv6, return_filter,
     };
     use crate::bridge::{DnsRequest, PortMap};
     use crate::health::TrafficHealth;
@@ -417,13 +424,13 @@ mod win {
     impl WinCapture {
         pub fn start(
             bridge_port: u16,
-            exclude_local_port: u16,
+            own: OwnLinks,
             ports: Arc<PortMap>,
             dns_tx: mpsc::Sender<DnsRequest>,
             mut inject_rx: mpsc::Receiver<crate::bridge::Injection>,
             health: Arc<TrafficHealth>,
         ) -> std::io::Result<Self> {
-            let filter = super::outbound_filter(exclude_local_port);
+            let filter = super::outbound_filter(own);
             let outbound = Arc::new(SharedHandle::new(&filter)?);
             let inbound = Arc::new(SharedHandle::new(&return_filter(bridge_port))?);
 
@@ -703,11 +710,84 @@ mod tests {
 
     #[test]
     fn outbound_filter_excludes_the_tunnel_port_only() {
-        assert_eq!(outbound_filter(0), super::FILTER);
-        let filter = outbound_filter(55555);
+        let own = |tunnel_port| OwnLinks {
+            tunnel_port,
+            standby: None,
+        };
+        assert_eq!(outbound_filter(own(0)), super::FILTER);
+        let filter = outbound_filter(own(55555));
         assert!(filter.contains("and (udp or tcp.SrcPort != 55555)"));
         assert!(filter.starts_with(super::FILTER));
-        assert!(!outbound_filter(0).contains("SrcPort"));
+        assert!(!outbound_filter(own(0)).contains("SrcPort"));
+    }
+
+    #[cfg(windows)]
+    #[link(name = "WinDivert")]
+    unsafe extern "C" {
+        fn WinDivertHelperEvalFilter(
+            filter: *const std::ffi::c_char,
+            packet: *const std::ffi::c_void,
+            len: u32,
+            address: *const std::ffi::c_void,
+        ) -> i32;
+    }
+
+    /// What the driver itself would do with an outbound packet.
+    #[cfg(windows)]
+    fn captured(own: OwnLinks, packet: &[u8]) -> bool {
+        let filter = std::ffi::CString::new(outbound_filter(own)).unwrap();
+        // WINDIVERT_ADDRESS: an 8 byte time stamp, then the flags; bit 17 is outbound.
+        let mut address = [0u64; 10];
+        address[1] = 1 << 17 | u64::from(packet[0] >> 4 == 6) << 20;
+        // SAFETY: filter is NUL-terminated, the address is 80 bytes, the length exact.
+        let hit = unsafe {
+            WinDivertHelperEvalFilter(
+                filter.as_ptr(),
+                packet.as_ptr().cast(),
+                packet.len() as u32,
+                address.as_ptr().cast(),
+            )
+        };
+        if hit == 0 {
+            let error = std::io::Error::last_os_error();
+            assert_ne!(error.raw_os_error(), Some(87), "invalid filter or packet");
+        }
+        hit != 0
+    }
+
+    /// Port 50000 is the source port of the test packets.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_way_to_the_relay_is_free_for_a_standby_connection() {
+        let v4 = |dest| tcp_syn_to(dest, 443);
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        v6[6] = 6;
+        v6[24..40].copy_from_slice(&"2001:db8::7".parse::<Ipv6Addr>().unwrap().octets());
+        v6.extend_from_slice(&v4([1, 1, 1, 1])[20..]);
+        let own = |standby: Option<(u16, &str)>| OwnLinks {
+            tunnel_port: 40000,
+            standby: standby.map(|(port, ip)| (port, ip.parse().unwrap())),
+        };
+        assert!(captured(own(None), &v4([192, 0, 2, 7])));
+        assert!(captured(own(None), &v6));
+        let relay4 = own(Some((50000, "192.0.2.7")));
+        assert!(!captured(relay4, &v4([192, 0, 2, 7])));
+        assert!(captured(relay4, &v4([192, 0, 2, 8])));
+        assert!(captured(relay4, &v6));
+        let relay6 = own(Some((50000, "2001:db8::7")));
+        assert!(!captured(relay6, &v6));
+        assert!(captured(relay6, &v4([192, 0, 2, 7])));
+        assert!(captured(
+            own(Some((50001, "192.0.2.7"))),
+            &v4([192, 0, 2, 7])
+        ));
+        let using = OwnLinks {
+            tunnel_port: 50000,
+            standby: None,
+        };
+        assert!(!captured(using, &v4([192, 0, 2, 7])));
     }
 
     fn tcp_syn_v6_to(dest: [u8; 16], dest_port: u16) -> Vec<u8> {

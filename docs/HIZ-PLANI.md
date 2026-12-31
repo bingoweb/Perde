@@ -30,7 +30,7 @@ Her satır, aynı bilgisayar ve hatta 31 Aralık 2026'da yapılan tek ölçümü
 | Verinin yanıt beklemeden yollanması | 0.1.11 |
 | DNS önbelleği: yeniden bağlanınca korunur, "kayıt yok" yanıtlarını ve ek bilgi taşıyan sorguları da saklar, süresi dolmadan yeniler, aynı sorguları birleştirir | 0.1.11 |
 | Sunucuda alan adı önbelleği ve adres yarıştırma | Çıkarıldı: istemci sunucuya zaten IP adresi yollar, kazanç olmazdı |
-| Hızlı yeniden bağlanma | 0.1.12 |
+| Hızlı yeniden bağlanma (ADR-0011) | 0.1.12: ölen hat gerçek hatta 2,2–2,3 saniyede yenileniyor; gerçek sunucuya bağlanma 0,95 saniyeden 0,4 saniyeye indi |
 | Sunucuya giden yolun seçenekleri | Gizliliği ve altyapıyı etkiler; yalnız gerekirse ve kullanıcı onaylarsa |
 
 ## Bitmiş sayılması için

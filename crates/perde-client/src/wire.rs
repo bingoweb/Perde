@@ -7,7 +7,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::Sleep;
 
 /// Size range of the tiny ClientHello segments.
 pub const MIN_CHUNK: usize = 1;
@@ -33,7 +32,7 @@ pub struct FragmentStream<S> {
     chunk: usize,
     gap: Duration,
     prefix: usize,
-    delay: Option<Pin<Box<Sleep>>>,
+    delay: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl<S> FragmentStream<S> {
@@ -88,7 +87,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
             self.offset = 0;
         }
         if let Some(delay) = self.delay.as_mut() {
-            if delay.as_mut().poll(cx).is_pending() {
+            if Pin::new(delay).poll(cx).is_pending() {
                 return Poll::Pending;
             }
             self.delay = None;
@@ -114,10 +113,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
                     self.pending.clear();
                     Poll::Ready(Ok(buf.len()))
                 } else {
-                    self.delay = Some(Box::pin(tokio::time::sleep(self.gap)));
-                    // Poll once now so the timer registers its waker.
-                    if let Some(delay) = self.delay.as_mut() {
-                        let _ = delay.as_mut().poll(cx);
+                    // The timer of the runtime is 15 ms coarse on Windows, which made
+                    // every connection wait half a second; a sleeping thread is exact.
+                    let gap = self.gap;
+                    let mut delay = tokio::task::spawn_blocking(move || std::thread::sleep(gap));
+                    // Poll once now so the wait registers its waker.
+                    if Pin::new(&mut delay).poll(cx).is_ready() {
+                        cx.waker().wake_by_ref();
+                    } else {
+                        self.delay = Some(delay);
                     }
                     Poll::Pending
                 }
@@ -266,7 +270,7 @@ mod tests {
         let rejoined: Vec<u8> = chunks.iter().flatten().copied().collect();
         assert_eq!(rejoined, payload);
         assert!(
-            elapsed < Duration::from_millis(500),
+            elapsed < Duration::from_millis(250),
             "too slow: {elapsed:?}"
         );
     }
