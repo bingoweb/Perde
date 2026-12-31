@@ -5,6 +5,8 @@
 //! and Windows Firewall itself is never changed: there is nothing to restore.
 //! The filters survive the client (a crash must not open the way) but not a reboot.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use crate::killswitch::Policy;
 
 /// Traffic a filter applies to, for IPv4 and IPv6 alike.

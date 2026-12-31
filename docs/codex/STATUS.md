@@ -60,6 +60,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-31 — Claude, 2.8 CI follow-up: Linux clippy rejected the Windows-only filter table in `wfp.rs` as unused (run 52980056171, nothing was published); dead code is allowed there off Windows. The Windows job had already accepted every filter for real. Checked before the push with clippy for x86_64-unknown-linux-gnu.
 - 2026-12-31 — Claude, 2.8 (0.1.10): kill switch moved from Windows Firewall defaults (PowerShell, 4–5 s on the UI thread, bypassed by every allow rule) to WFP filters in an own sublayer (`wfp.rs`, ADR-0009); `policy.ps1` now only undoes what 0.1.9 and older left, in the background, repeated until it works. Relay lookup asks two DoH services at once. Icon and version resource written by `build.rs` without a new crate. release.yml runs the Windows client tests before building.
 - Live run (elevated release build, user approved, not installed): old block left on purpose → connected in 3.9 s and restored; longest UI stall 272 ms; crash with an allow-all firewall rule present: no web, no DNS, loopback works; cut link: 0 leaks, back in ~9 s; manual disconnect 0.3 s, reconnect 1.1 s; exit leaves nothing. Direct vs tunnel first byte p50 154/285 ms; one request waited 5.7 s behind a download → `docs/HIZ-PLANI.md`. Not tried: the installer itself, logon start.
 - Independent review: fix first; all eight findings fixed or documented in ADR-0009. Gate Hepsi geçti. (121 client unit tests).
