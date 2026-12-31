@@ -68,18 +68,35 @@ pub async fn resolve_dns(query: &[u8], upstream: SocketAddr, timeout: Duration) 
     let socket = UdpSocket::bind(bind).await.ok()?;
     // Connect the socket so only datagrams from the upstream resolver are accepted.
     socket.connect(upstream).await.ok()?;
-    socket.send(query).await.ok()?;
     let mut buf = [0u8; 4096];
-    match tokio::time::timeout(timeout, socket.recv(&mut buf)).await {
-        Ok(Ok(read)) => Some(buf[..read].to_vec()),
-        _ => None,
+    // Ask a second time before giving up: a single lost packet is not a failure.
+    for wait in [timeout / 5, timeout / 5 * 4] {
+        socket.send(query).await.ok()?;
+        if let Ok(Ok(read)) = tokio::time::timeout(wait, socket.recv(&mut buf)).await {
+            return Some(buf[..read].to_vec());
+        }
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn a_lost_dns_packet_is_asked_again() {
+        let stub = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = stub.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            stub.recv_from(&mut buf).await.unwrap();
+            let (read, peer) = stub.recv_from(&mut buf).await.unwrap();
+            stub.send_to(&buf[..read], peer).await.unwrap();
+        });
+        let answer = resolve_dns(b"query", upstream, Duration::from_secs(1)).await;
+        assert_eq!(answer.as_deref(), Some(&b"query"[..]));
+    }
 
     #[test]
     fn blocks_private_and_special_addresses() {

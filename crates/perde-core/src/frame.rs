@@ -18,6 +18,8 @@ pub enum FrameKind {
     DnsQuery,
     DnsResponse,
     Pad,
+    /// Data bytes that have arrived so far (`flow`).
+    Report,
 }
 
 impl FrameKind {
@@ -36,6 +38,7 @@ impl FrameKind {
             Self::DnsQuery => 0x0A,
             Self::DnsResponse => 0x0B,
             Self::Pad => 0x0C,
+            Self::Report => 0x0D,
         }
     }
 
@@ -54,6 +57,7 @@ impl FrameKind {
             0x0A => Self::DnsQuery,
             0x0B => Self::DnsResponse,
             0x0C => Self::Pad,
+            0x0D => Self::Report,
             _ => return None,
         })
     }
@@ -211,7 +215,7 @@ pub fn parse_open_payload(payload: &[u8]) -> Result<(String, u16), FrameError> {
 mod tests {
     use super::*;
 
-    const ALL_KINDS: [FrameKind; 12] = [
+    const ALL_KINDS: [FrameKind; 13] = [
         FrameKind::Challenge,
         FrameKind::Auth,
         FrameKind::AuthOk,
@@ -224,6 +228,7 @@ mod tests {
         FrameKind::DnsQuery,
         FrameKind::DnsResponse,
         FrameKind::Pad,
+        FrameKind::Report,
     ];
 
     #[test]
@@ -233,7 +238,7 @@ mod tests {
             assert_eq!(FrameKind::from_u8(value), Some(kind));
         }
         assert_eq!(FrameKind::from_u8(0x00), None);
-        assert_eq!(FrameKind::from_u8(0x0D), None);
+        assert_eq!(FrameKind::from_u8(0x0E), None);
         assert_eq!(FrameKind::from_u8(0xFF), None);
         assert_eq!(FrameKind::Challenge.to_u8(), 0x01);
         assert_eq!(FrameKind::DnsResponse.to_u8(), 0x0B);

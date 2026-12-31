@@ -2,6 +2,19 @@
 // closing that console would end Perde. Commands attach to the caller's console.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+/// Print to the console the command was typed in; a window program has none itself.
+fn attach_console() {
+    #[cfg(windows)]
+    // SAFETY: no pointers; failure only means that nothing is printed.
+    unsafe {
+        windows_sys::Win32::System::Console::AttachConsole(
+            windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
+}
+
+const OPTIONS: &str = "--surum --tani --dns-test --hiz --yuk --duman --geri-al --kaldir";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args
@@ -12,12 +25,7 @@ fn main() {
         std::process::exit(perde_client::watchdog::run(pid));
     }
     if let Some(pos) = args.iter().position(|arg| arg == "--duman") {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(
-                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
-        }
+        attach_console();
         let seconds = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(30);
         let config_override = args.get(pos + 2).map(String::as_str);
         perde_client::smoke(seconds, config_override);
@@ -31,12 +39,7 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "--dns-test") {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(
-                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
-        }
+        attach_console();
         let config_override = args
             .iter()
             .position(|arg| arg == "--dns-test")
@@ -45,30 +48,36 @@ fn main() {
         perde_client::dns_test(config_override);
         return;
     }
+    if args.iter().any(|arg| arg == "--hiz") {
+        attach_console();
+        perde_client::speed::speed_test();
+        return;
+    }
     if let Some(pos) = args.iter().position(|arg| arg == "--yuk") {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(
-                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
-        }
+        attach_console();
         let seconds = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(20);
         perde_client::load_test(seconds);
         return;
     }
     if args.iter().any(|arg| arg == "--tani" || arg == "--surum") {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(
-                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
-        }
+        attach_console();
         if std::env::args().any(|arg| arg == "--surum") {
             println!("Perde {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         perde_client::diagnose();
         return;
+    }
+
+    // A mistyped option must never open the window or touch the network.
+    if let Some(option) = args
+        .iter()
+        .skip(1)
+        .find(|arg| arg.starts_with("--") && *arg != perde_client::elevation::ELEVATED_FLAG)
+    {
+        attach_console();
+        eprintln!("perde: unknown option {option} (known: {OPTIONS})");
+        std::process::exit(2);
     }
 
     #[cfg(windows)]

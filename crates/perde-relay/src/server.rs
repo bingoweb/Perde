@@ -9,13 +9,13 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use perde_core::PROTOCOL_VERSION;
 use perde_core::crypto::SessionCipher;
 use perde_core::frame::{Frame, FrameKind, parse_open_payload};
+use perde_core::{FEATURES, PROTOCOL_VERSION, flow};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -26,6 +26,9 @@ pub const DEFAULT_DNS_UPSTREAM: &str = "1.1.1.1:53";
 /// Frames kept per stream for a target that reads slower than the client sends
 /// (at most 4 MiB). A stream that falls further behind is closed.
 const STREAM_BUFFER_FRAMES: usize = 128;
+
+/// Transfer frames waiting for the way to the client.
+const BULK_QUEUE: usize = 4;
 
 /// Environment variable that allows private targets (tests only).
 pub const ALLOW_PRIVATE_ENV: &str = "PERDE_ALLOW_PRIVATE_TARGETS";
@@ -169,6 +172,18 @@ async fn send_sealed(
         .is_ok()
 }
 
+async fn send_report(socket: &mut WebSocket, cipher: &mut SessionCipher, total: u64) -> bool {
+    let report = flow::report(total);
+    send_sealed(
+        socket,
+        cipher,
+        report.kind,
+        report.stream_id,
+        report.payload,
+    )
+    .await
+}
+
 async fn recv_sealed(
     socket: &mut WebSocket,
     cipher: &mut SessionCipher,
@@ -204,14 +219,23 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
-    if !send_raw(&mut socket, FrameKind::AuthOk, 0, Vec::new()).await {
+    if !send_raw(&mut socket, FrameKind::AuthOk, 0, vec![FEATURES]).await {
         return;
     }
     let mut cipher = SessionCipher::server(&state.config.token, &nonce);
 
     // Only this loop writes the WebSocket. An outstanding dial reserves its id
     // but never blocks unrelated streams. Dropping the set cancels every worker.
-    let (out, mut replies) = mpsc::channel::<Frame>(128);
+    let (urgent_tx, mut urgent) = mpsc::channel::<Frame>(256);
+    // Kept short: whatever waits here delays the first bytes of every other stream.
+    let (bulk_tx, mut bulk) = mpsc::channel::<Frame>(BULK_QUEUE);
+    let out = Out {
+        urgent: urgent_tx,
+        bulk: bulk_tx,
+    };
+    let mut sender = flow::Sender::default();
+    let mut receiver = flow::Receiver::default();
+    let mut client_takes_reports = false;
     let mut streams = HashMap::<u32, Option<mpsc::Sender<Vec<u8>>>>::new();
     let mut workers = tokio::task::JoinSet::new();
     let dns_slots = Arc::new(tokio::sync::Semaphore::new(32));
@@ -244,7 +268,24 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         streams.insert(id, Some(tx));
                         workers.spawn(run_stream(frame, state.clone(), rx, out.clone()));
                     }
+                    FrameKind::Report => {
+                        let Some(total) = flow::parse_report(&frame.payload) else { break };
+                        sender.reported(total, Instant::now());
+                        // Answer the first one, so the client limits itself from the start.
+                        if !client_takes_reports
+                            && !send_report(&mut socket, &mut cipher, receiver.total()).await
+                        {
+                            break;
+                        }
+                        client_takes_reports = true;
+                    }
                     FrameKind::Data => {
+                        if let Some(report) = receiver.arrived(frame.payload.len())
+                            && client_takes_reports
+                            && !send_report(&mut socket, &mut cipher, report).await
+                        {
+                            break;
+                        }
                         if let Some(slot) = streams.get_mut(&id)
                             && slot.as_ref().is_some_and(|tx| tx.try_send(frame.payload).is_err())
                         {
@@ -266,7 +307,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         };
                         let upstream = state.config.dns_upstream;
                         let timeout = state.config.dns_timeout;
-                        let tx = out.clone();
+                        let tx = out.urgent.clone();
                         workers.spawn(async move {
                             let _slot = slot;
                             let reply = relay::resolve_dns(&frame.payload, upstream, timeout)
@@ -278,15 +319,36 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     _ => break,
                 }
             }
-            Some(reply) = replies.recv() => {
-                let id = reply.stream_id;
-                if matches!(reply.kind, FrameKind::OpenError | FrameKind::Close) {
-                    streams.remove(&id);
+            Some(reply) = urgent.recv() => {
+                if reply.kind == FrameKind::OpenError {
+                    streams.remove(&reply.stream_id);
                 }
-                if !send_sealed(&mut socket, &mut cipher, reply.kind, id, reply.payload).await { break; }
+                if !send_sealed(&mut socket, &mut cipher, reply.kind, reply.stream_id, reply.payload).await { break; }
+            }
+            Some(reply) = bulk.recv(), if sender.may_send() => {
+                // OpenOk was queued before the stream's data and has to leave first.
+                let mut alive = true;
+                while alive && let Ok(first) = urgent.try_recv() {
+                    if first.kind == FrameKind::OpenError {
+                        streams.remove(&first.stream_id);
+                    }
+                    alive = send_sealed(&mut socket, &mut cipher, first.kind, first.stream_id, first.payload).await;
+                }
+                if reply.kind == FrameKind::Close {
+                    streams.remove(&reply.stream_id);
+                }
+                sender.sent(reply.payload.len(), Instant::now());
+                if !alive || !send_sealed(&mut socket, &mut cipher, reply.kind, reply.stream_id, reply.payload).await { break; }
             }
         }
     }
+}
+
+/// The two ways to the client. Answers to DNS and Open overtake transfers.
+#[derive(Clone)]
+struct Out {
+    urgent: mpsc::Sender<Frame>,
+    bulk: mpsc::Sender<Frame>,
 }
 
 async fn connect_target(payload: &[u8], config: &RelayConfig) -> Result<TcpStream, &'static str> {
@@ -313,25 +375,33 @@ async fn connect_target(payload: &[u8], config: &RelayConfig) -> Result<TcpStrea
         .map_err(|_| "connect failed")
 }
 
-async fn run_stream(
-    open: Frame,
-    state: AppState,
-    mut input: mpsc::Receiver<Vec<u8>>,
-    out: mpsc::Sender<Frame>,
-) {
+async fn run_stream(open: Frame, state: AppState, mut input: mpsc::Receiver<Vec<u8>>, out: Out) {
     let id = open.stream_id;
     let dial = tokio::time::timeout(
         Duration::from_secs(10),
         connect_target(&open.payload, &state.config),
     );
-    let result = tokio::select! {
-        result=dial=>result.unwrap_or(Err("connect failed")),
-        _=input.recv()=>{let _=out.send(Frame::new(FrameKind::Close,id,vec![])).await;return;}
+    tokio::pin!(dial);
+    // The client may send its first data at once. One piece is taken here, the rest
+    // waits in the queue; the end of the queue means the client has given up.
+    let mut early = None;
+    let result = loop {
+        tokio::select! {
+            result = &mut dial => break result.unwrap_or(Err("connect failed")),
+            data = input.recv(), if early.is_none() => {
+                if data.is_none() {
+                    let _ = out.bulk.send(Frame::new(FrameKind::Close, id, vec![])).await;
+                    return;
+                }
+                early = data;
+            }
+        }
     };
     let stream = match result {
         Ok(stream) => stream,
         Err(reason) => {
             let _ = out
+                .urgent
                 .send(Frame::new(
                     FrameKind::OpenError,
                     id,
@@ -343,6 +413,7 @@ async fn run_stream(
     };
     let _ = stream.set_nodelay(true);
     if out
+        .urgent
         .send(Frame::new(FrameKind::OpenOk, id, vec![]))
         .await
         .is_err()
@@ -355,6 +426,7 @@ async fn run_stream(
         while let Ok(n) = reader.read(&mut buf).await {
             if n == 0
                 || out
+                    .bulk
                     .send(Frame::new(FrameKind::Data, id, buf[..n].to_vec()))
                     .await
                     .is_err()
@@ -364,7 +436,10 @@ async fn run_stream(
         }
     };
     let send = async {
-        while let Some(data) = input.recv().await {
+        while let Some(data) = match early.take() {
+            Some(data) => Some(data),
+            None => input.recv().await,
+        } {
             if !matches!(
                 tokio::time::timeout(Duration::from_secs(30), writer.write_all(&data)).await,
                 Ok(Ok(()))
@@ -379,5 +454,8 @@ async fn run_stream(
         ()=&mut receive=>{},
         ()=send=>{let _=tokio::time::timeout(Duration::from_secs(5),receive).await;}
     }
-    let _ = out.send(Frame::new(FrameKind::Close, id, vec![])).await;
+    let _ = out
+        .bulk
+        .send(Frame::new(FrameKind::Close, id, vec![]))
+        .await;
 }

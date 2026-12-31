@@ -109,6 +109,8 @@ pub struct App {
     runtime: Option<tokio::runtime::Runtime>,
     rx: Receiver<AppEvent>,
     kill_switch: KillSwitch,
+    /// Outlives a connection, so known names stay known after a reconnect.
+    dns_cache: Arc<std::sync::Mutex<bridge::DnsCache>>,
     wants_connected: bool,
     last_attempt: Option<Instant>,
     last_error: Option<String>,
@@ -141,6 +143,7 @@ impl App {
             wants_connected: false,
             last_attempt: None,
             last_error: None,
+            dns_cache: Arc::default(),
             traffic: None,
         }
     }
@@ -466,6 +469,7 @@ impl App {
         .map_err(TrafficError::Capture)?;
         let bridge_tunnel = Arc::clone(&tunnel);
         let bridge_health = Arc::clone(&health);
+        let dns_cache = Arc::clone(&self.dns_cache);
         let bridge = self.rt().spawn(async move {
             bridge::run(
                 listeners,
@@ -474,6 +478,7 @@ impl App {
                 dns_rx,
                 inject_tx,
                 bridge_health,
+                dns_cache,
             )
             .await;
         });

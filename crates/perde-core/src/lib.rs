@@ -1,6 +1,7 @@
 //! Shared constants and tunnel framing for Perde.
 
 pub mod crypto;
+pub mod flow;
 pub mod frame;
 
 /// Display name of the product.
@@ -8,6 +9,12 @@ pub const APP_NAME: &str = "Perde";
 
 /// Version of the tunnel protocol between client and relay.
 pub const PROTOCOL_VERSION: u16 = 1;
+
+/// First payload byte of AuthOk: the relay accepts Data before it has sent OpenOk
+/// and understands Report frames. Older relays send an empty payload, older clients
+/// ignore it. A peer sends Reports only after it knows the other side takes them:
+/// the client from this byte, the relay from the client's first Report.
+pub const FEATURES: u8 = 1;
 
 /// Default tunnel endpoint used by the client until the user changes it.
 pub const DEFAULT_SERVER_URL: &str = "wss://perde.taylansoylu.tech/tunnel";

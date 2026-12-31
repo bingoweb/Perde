@@ -44,6 +44,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] 2.3 — Administrator elevation on manual start
 - [x] [C] 2.7 — 0.1.9: bağlantı, tepsi, kill switch ve kurulum düzeltmeleri
 - [x] [C] 2.8 — 0.1.10: Windows Filtre Platformu ile kill switch, donmayan pencere, program simgesi
+- [x] [C] 2.9 — 0.1.11: akış denetimi, erken veri, kalıcı DNS önbelleği, `--hiz` ölçümü
 - [ ] 2.4 — Version 0.1.2 release note and docs
 
 ## User queue
@@ -60,6 +61,10 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2026-12-31 — Claude, 2.9 (0.1.11, user request: best possible speed and latency): `--hiz` measured 140 ms per small request idle, 3.6 s during a download and 6.8 s during an upload; cause: megabytes queued in both peers and on the line. `perde-core/src/flow.rs` limits the data on the way by reports (new frame kind 0x0D, negotiated through the AuthOk byte), urgent frames overtake transfers, data leaves before OpenOk (ADR-0010). DNS cache outlives a connection, keeps negative and EDNS answers, merges and refreshes; the relay asks a lost DNS packet again. Unknown options are refused. Dropped from the plan: relay name cache (targets arrive as addresses).
+- Simulated line (52.8/13.2 Mbit/s, 70 ms): small request 4586 → 188 ms during download, 8101 → 238 ms during upload, 141 → 79 ms idle, same throughput, also with 120 ms jitter. New client against the live 0.1.10 relay works. Live figures after the release: `docs/HIZ-PLANI.md`.
+- Independent review: fix first; its blocker (an upload stalled when more than eight pieces left before OpenOk) reproduced red and fixed; all other findings fixed, each with a test where one was missing. Incident: a failed build let an old binary start as the full program with `--hiz`; stopped, filters removed, logon task restored.
+- Self-review — usability: nothing visible changes; Turkish: no new product strings, release note reread; correctness: old and new peers negotiate, order of Open and data pinned; security: sealing and DNS privacy unchanged.
 - 2026-12-31 — Claude, 2.8 CI follow-up: Linux clippy rejected the Windows-only filter table in `wfp.rs` as unused (run 52980056171, nothing was published); dead code is allowed there off Windows. The Windows job had already accepted every filter for real. Checked before the push with clippy for x86_64-unknown-linux-gnu.
 - 2026-12-31 — Claude, 2.8 (0.1.10): kill switch moved from Windows Firewall defaults (PowerShell, 4–5 s on the UI thread, bypassed by every allow rule) to WFP filters in an own sublayer (`wfp.rs`, ADR-0009); `policy.ps1` now only undoes what 0.1.9 and older left, in the background, repeated until it works. Relay lookup asks two DoH services at once. Icon and version resource written by `build.rs` without a new crate. release.yml runs the Windows client tests before building.
 - Live run (elevated release build, user approved, not installed): old block left on purpose → connected in 3.9 s and restored; longest UI stall 272 ms; crash with an allow-all firewall rule present: no web, no DNS, loopback works; cut link: 0 leaks, back in ~9 s; manual disconnect 0.3 s, reconnect 1.1 s; exit leaves nothing. Direct vs tunnel first byte p50 154/285 ms; one request waited 5.7 s behind a download → `docs/HIZ-PLANI.md`. Not tried: the installer itself, logon start.

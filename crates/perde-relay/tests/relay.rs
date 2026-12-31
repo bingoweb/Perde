@@ -125,6 +125,70 @@ async fn echo_server() -> u16 {
     port
 }
 
+/// The target speaks first, so its data and the relay's OpenOk race each other.
+#[tokio::test]
+async fn open_ok_always_comes_before_the_first_data() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.write_all(b"greeting").await;
+        }
+    });
+    let addr = start_relay("tok", vec![port], true, "127.0.0.1:1".parse().unwrap()).await;
+    let mut client = authenticated(addr, "tok").await;
+    for id in 1..=200 {
+        let open = Frame::new(FrameKind::Open, id, open_payload("127.0.0.1", port));
+        client.send(&open).await;
+    }
+    let mut open = std::collections::HashSet::new();
+    let mut greeted = 0;
+    while greeted < 200 {
+        let frame = client.recv().await;
+        match frame.kind {
+            FrameKind::OpenOk => assert!(open.insert(frame.stream_id)),
+            FrameKind::Data => {
+                assert!(open.contains(&frame.stream_id));
+                greeted += 1;
+            }
+            FrameKind::Close => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A client that has not reported anything is an older one: no Report for it.
+#[tokio::test]
+async fn only_a_reporting_client_gets_reports() {
+    let port = echo_server().await;
+    let addr = start_relay("tok", vec![port], true, "127.0.0.1:1".parse().unwrap()).await;
+    for reporting in [false, true] {
+        let mut client = authenticated(addr, "tok").await;
+        if reporting {
+            client
+                .send(&Frame::new(FrameKind::Report, 0, vec![0; 8]))
+                .await;
+        }
+        let open = Frame::new(FrameKind::Open, 1, open_payload("127.0.0.1", port));
+        client.send(&open).await;
+        for _ in 0..3 {
+            client
+                .send(&Frame::new(FrameKind::Data, 1, vec![7; 32 * 1024]))
+                .await;
+        }
+        let (mut echoed, mut reports) = (0, 0);
+        while echoed < 3 * 32 * 1024 {
+            let frame = client.recv().await;
+            match frame.kind {
+                FrameKind::Data => echoed += frame.payload.len(),
+                FrameKind::Report => reports += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(reports > 0, reporting);
+    }
+}
+
 #[tokio::test]
 async fn healthz_returns_version_and_protocol() {
     let addr = start_relay("tok", vec![443], false, "127.0.0.1:1".parse().unwrap()).await;

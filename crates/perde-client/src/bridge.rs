@@ -2,10 +2,11 @@
 //! through the tunnel, and answers DNS requests.
 
 use crate::health::TrafficHealth;
-use crate::tunnel::Tunnel;
+use crate::tunnel::{OPEN_TIMEOUT, TcpStreamHandle, Tunnel};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -322,10 +323,39 @@ pub fn parse_dns_packet(packet: &[u8]) -> Option<DnsRequest> {
     })
 }
 
-/// In-memory DNS cache keyed by the question section (name + type + class).
+/// Longest time an answer is kept, whatever its own lifetime says.
+const MAX_TTL: u32 = 3600;
+/// The same for "there is no such name" (RFC 2308 advises a short time).
+const MAX_NEGATIVE_TTL: u32 = 300;
+const MAX_ENTRIES: usize = 4096;
+
+#[derive(Debug)]
+struct CachedAnswer {
+    answer: Vec<u8>,
+    since: Instant,
+    ttl: Duration,
+}
+
+/// DNS answers by query. Lives as long as the program: a new connection to the
+/// relay does not make a known name unknown.
 #[derive(Debug, Default)]
 pub struct DnsCache {
-    entries: std::collections::HashMap<Vec<u8>, (Vec<u8>, std::time::Instant, std::time::Duration)>,
+    entries: HashMap<Vec<u8>, CachedAnswer>,
+}
+
+/// Everything in a query that may change its answer: all of it except the id and
+/// the letter case of the name. None for messages that are not plain queries.
+#[must_use]
+pub fn dns_cache_key(query: &[u8]) -> Option<Vec<u8>> {
+    let question = dns_question_key(query)?;
+    // Response, opcode, authoritative and truncated bits; answer and authority counts.
+    if query[2] & 0xFE != 0 || query[6..10] != [0; 4] {
+        return None;
+    }
+    let mut key = query[2..].to_vec();
+    let name_end = 10 + question.len() - 4;
+    key[10..name_end].make_ascii_lowercase();
+    Some(key)
 }
 
 impl DnsCache {
@@ -334,42 +364,51 @@ impl DnsCache {
         Self::default()
     }
 
-    /// Look up a cached answer that has not expired yet.
+    /// A cached answer that has not expired, and whether it soon will.
     #[must_use]
-    pub fn get(&self, key: &[u8], now: std::time::Instant) -> Option<Vec<u8>> {
-        let (answer, inserted, ttl) = self.entries.get(key)?;
-        let elapsed = now.saturating_duration_since(*inserted);
-        if elapsed >= *ttl {
+    pub fn get(&self, key: &[u8], now: Instant) -> Option<(Vec<u8>, bool)> {
+        let entry = self.entries.get(key)?;
+        let elapsed = now.saturating_duration_since(entry.since);
+        if elapsed >= entry.ttl {
             return None;
         }
-        let mut copy = answer.clone();
-        visit_ttls(answer, |pos, original| {
+        let mut copy = entry.answer.clone();
+        visit_ttls(&entry.answer, |pos, original| {
             let remaining = original.saturating_sub(elapsed.as_secs() as u32);
             copy[pos..pos + 4].copy_from_slice(&remaining.to_be_bytes());
         })?;
-        Some(copy)
+        Some((copy, elapsed * 4 >= entry.ttl * 3))
     }
 
-    pub fn insert(&mut self, key: Vec<u8>, answer: Vec<u8>, now: std::time::Instant) {
+    pub fn insert(&mut self, key: Vec<u8>, answer: Vec<u8>, now: Instant) {
         let Some(seconds) = dns_answer_ttl(&answer) else {
             return;
         };
-        if seconds == 0
-            || answer[2] & 2 != 0
-            || answer[3] & 15 != 0
-            || dns_question_key(&answer).as_ref() != Some(&key)
+        let same_question = dns_question_key(&answer).is_some_and(|question| {
+            key.get(10..10 + question.len())
+                .is_some_and(|asked| asked.eq_ignore_ascii_case(&question))
+        });
+        // Truncated answers and server failures are not worth keeping.
+        if seconds == 0 || !same_question || answer[2] & 2 != 0 || !matches!(answer[3] & 15, 0 | 3)
         {
             return;
         }
-        let ttl = std::time::Duration::from_secs(u64::from(seconds.min(3600)));
-        if self.entries.len() >= 1024 {
+        if self.entries.len() >= MAX_ENTRIES {
             self.entries
-                .retain(|_, (_, start, limit)| now.saturating_duration_since(*start) < *limit);
-            if self.entries.len() >= 1024 {
+                .retain(|_, entry| now.saturating_duration_since(entry.since) < entry.ttl);
+            if self.entries.len() >= MAX_ENTRIES {
                 return;
             }
         }
-        self.entries.insert(key, (answer, now, ttl));
+        let ttl = Duration::from_secs(u64::from(seconds));
+        self.entries.insert(
+            key,
+            CachedAnswer {
+                answer,
+                since: now,
+                ttl,
+            },
+        );
     }
 }
 
@@ -406,7 +445,8 @@ pub fn dns_question_key(query: &[u8]) -> Option<Vec<u8>> {
     Some(query[12..end].to_vec())
 }
 
-/// Smallest TTL among the answer records of a DNS reply, if readable.
+/// Seconds a DNS reply may be kept: the smallest TTL of its records. "No such name"
+/// and "no such record" count only with the SOA record that limits them.
 #[must_use]
 pub fn dns_answer_ttl(answer: &[u8]) -> Option<u32> {
     visit_ttls(answer, |_, _| {})
@@ -437,10 +477,10 @@ fn visit_ttls(answer: &[u8], mut visit: impl FnMut(usize, u32)) -> Option<u32> {
     let mut min_ttl: Option<u32> = None;
     let extra = usize::from(u16::from_be_bytes([answer[8], answer[9]]))
         + usize::from(u16::from_be_bytes([answer[10], answer[11]]));
-    if ancount == 0 {
-        return None;
-    }
-    for _ in 0..ancount + extra {
+    let authority = ancount..ancount + usize::from(u16::from_be_bytes([answer[8], answer[9]]));
+    let negative = ancount == 0 || answer[3] & 15 == 3;
+    let mut limited = false;
+    for index in 0..ancount + extra {
         // NAME
         loop {
             let len = *answer.get(pos)? as usize;
@@ -473,8 +513,16 @@ fn visit_ttls(answer: &[u8], mut visit: impl FnMut(usize, u32)) -> Option<u32> {
         if rtype != 41 {
             min_ttl = Some(min_ttl.map_or(ttl, |current| current.min(ttl)));
         }
+        if rtype == 6 && authority.contains(&index) && rdlength >= 20 {
+            let minimum = u32::from_be_bytes(answer[pos - 4..pos].try_into().ok()?);
+            min_ttl = min_ttl.map(|current| current.min(minimum).min(MAX_NEGATIVE_TTL));
+            limited = true;
+        }
     }
-    min_ttl
+    if negative && !limited {
+        return None;
+    }
+    min_ttl.map(|ttl| ttl.min(MAX_TTL))
 }
 
 /// Build an inbound IPv6/UDP reply to a captured DNS query (same idea as
@@ -546,51 +594,80 @@ pub fn parse_dns_packet_v6(packet: &[u8]) -> Option<DnsRequest> {
     })
 }
 
-async fn answer_dns(
-    request: DnsRequest,
+/// What every DNS job of one bridge shares.
+struct DnsDesk {
     cache: Arc<Mutex<DnsCache>>,
+    /// Queries on their way to the relay, with everyone else who asked the same.
+    asked: Mutex<HashMap<Vec<u8>, Vec<DnsRequest>>>,
     tx: InjectSender,
     tunnel: Arc<Tunnel>,
     health: Arc<TrafficHealth>,
-) {
-    // Only cache standard recursive questions without EDNS options.
-    let key = dns_question_key(&request.query).filter(|k| {
-        request.query[2..4] == [1, 0]
-            && request.query.len() == 12 + k.len()
-            && request.query[6..12] == [0; 6]
-    });
-    let cached = key.as_deref().and_then(|k| {
-        cache
+}
+
+impl DnsDesk {
+    async fn reply(&self, request: &DnsRequest, answer: Vec<u8>) {
+        let answer = rebind_answer(&request.query, answer);
+        if let Some(reply) = dns_injection(request, &answer) {
+            let _ = self.tx.send(reply).await;
+        }
+    }
+
+    async fn answer(&self, request: DnsRequest) {
+        let Some(key) = dns_cache_key(&request.query) else {
+            let answer = self.ask(&request.query).await;
+            if let Some(answer) = answer.or_else(|| servfail_for(&request.query)) {
+                self.reply(&request, answer).await;
+            }
+            return;
+        };
+        let cached = self
+            .cache
             .lock()
             .expect("dns cache")
-            .get(k, std::time::Instant::now())
-    });
-    let answer = if let Some(hit) = cached {
-        rebind_answer(&request.query, hit)
-    } else {
-        match tunnel.resolve(&request.query).await {
-            Ok(answer) => {
-                health.record_dns_ok();
-                if let Some(k) = key {
-                    cache.lock().expect("dns cache").insert(
-                        k,
-                        answer.clone(),
-                        std::time::Instant::now(),
-                    );
-                }
-                answer
+            .get(&key, Instant::now());
+        let query = request.query.clone();
+        let mut waiting = vec![request];
+        if let Some((answer, expiring)) = cached {
+            self.reply(&waiting[0], answer).await;
+            if !expiring {
+                return;
             }
-            Err(_) => {
-                health.record_dns_error();
-                match servfail_for(&request.query) {
-                    Some(a) => a,
-                    None => return,
-                }
+            // Ask again while the old answer still serves, so nobody waits later.
+            waiting.clear();
+        }
+        {
+            let mut asked = self.asked.lock().expect("dns jobs");
+            if let Some(others) = asked.get_mut(&key) {
+                others.append(&mut waiting);
+                return;
+            }
+            asked.insert(key.clone(), Vec::new());
+        }
+        let answer = self.ask(&query).await;
+        if let Some(answer) = &answer {
+            self.cache.lock().expect("dns cache").insert(
+                key.clone(),
+                answer.clone(),
+                Instant::now(),
+            );
+        }
+        let others = self.asked.lock().expect("dns jobs").remove(&key);
+        waiting.extend(others.into_iter().flatten());
+        for request in waiting {
+            if let Some(answer) = answer.clone().or_else(|| servfail_for(&request.query)) {
+                self.reply(&request, answer).await;
             }
         }
-    };
-    if let Some(reply) = dns_injection(&request, &answer) {
-        let _ = tx.send(reply).await;
+    }
+
+    async fn ask(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let answer = self.tunnel.resolve(query).await.ok();
+        if answer.is_some() {
+            self.health.record_dns_ok();
+        } else {
+            self.health.record_dns_error();
+        }
+        answer
     }
 }
 
@@ -616,13 +693,18 @@ pub async fn run(
     mut dns_rx: mpsc::Receiver<DnsRequest>,
     inject_tx: InjectSender,
     health: Arc<TrafficHealth>,
+    cache: Arc<Mutex<DnsCache>>,
 ) {
-    let dns_tunnel = Arc::clone(&tunnel);
-    let dns_health = Arc::clone(&health);
+    let desk = Arc::new(DnsDesk {
+        cache,
+        asked: Mutex::default(),
+        tx: inject_tx,
+        tunnel: Arc::clone(&tunnel),
+        health: Arc::clone(&health),
+    });
     let mut set = tokio::task::JoinSet::new();
     set.spawn(async move {
-        let cache = Arc::new(Mutex::new(DnsCache::new()));
-        let mut work=tokio::task::JoinSet::new();
+        let mut work = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 result = work.join_next(), if !work.is_empty() => {
@@ -630,7 +712,8 @@ pub async fn run(
                 }
                 req = dns_rx.recv(), if work.len() < 32 => {
                     let Some(request) = req else { break };
-                    work.spawn(answer_dns(request, Arc::clone(&cache), inject_tx.clone(), Arc::clone(&dns_tunnel), Arc::clone(&dns_health)));
+                    let desk = Arc::clone(&desk);
+                    work.spawn(async move { desk.answer(request).await });
                 }
             }
         }
@@ -661,6 +744,33 @@ pub async fn run(
     let _ = set.join_next().await;
 }
 
+/// Pieces of an application's data sent on before the target has been reached: a
+/// first request, not an upload to a target that may not exist.
+const EARLY_READS: u32 = 8;
+
+/// What the tunnel has to say about one connection.
+enum FromTunnel {
+    Opened,
+    /// Refused, no answer in time, or the tunnel is gone.
+    NotOpened,
+    Data(Vec<u8>),
+    End,
+}
+
+/// Wait for the next event. Can be cancelled and called again.
+async fn next_event(handle: &mut TcpStreamHandle, deadline: tokio::time::Instant) -> FromTunnel {
+    if !handle.is_open() {
+        return match tokio::time::timeout_at(deadline, handle.opened()).await {
+            Ok(true) => FromTunnel::Opened,
+            _ => FromTunnel::NotOpened,
+        };
+    }
+    handle
+        .recv()
+        .await
+        .map_or(FromTunnel::End, FromTunnel::Data)
+}
+
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
@@ -672,7 +782,8 @@ async fn handle_connection(
         return;
     };
     let _ = stream.set_nodelay(true);
-    let Ok(mut handle) = tunnel.open_tcp(&target.host, target.port).await else {
+    let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
+    let Ok(mut handle) = tunnel.open_early(&target.host, target.port).await else {
         health.record_tcp_error();
         ports.remove(peer.port());
         return;
@@ -680,12 +791,14 @@ async fn handle_connection(
     let (mut reader, mut writer) = stream.into_split();
     let mut buf = vec![0u8; 16_384];
     let mut reading = true;
+    let mut early = 0;
     loop {
+        // Every event ends the select, so the conditions below are looked at afresh.
         tokio::select! {
-            read = reader.read(&mut buf), if reading => {
+            read = reader.read(&mut buf), if reading && (handle.is_open() || early < EARLY_READS) => {
                 match read {
                     Ok(0) => {
-                        reading=false;
+                        reading = false;
                         handle.finish_writing().await;
                     }
                     Err(_) => break,
@@ -694,22 +807,30 @@ async fn handle_connection(
                             health.record_tcp_error();
                             break;
                         }
-                        health.record_tcp_ok();
-                    }
-                }
-            }
-            chunk = handle.recv() => {
-                match chunk {
-                    Some(chunk) => {
-                        if writer.write_all(&chunk).await.is_err() {
-                            health.record_tcp_error();
-                            break;
+                        // Before the target is reached this proves nothing yet.
+                        if handle.is_open() {
+                            health.record_tcp_ok();
+                        } else {
+                            early += 1;
                         }
-                        health.record_tcp_ok();
                     }
-                    None => break,
                 }
             }
+            event = next_event(&mut handle, deadline) => match event {
+                FromTunnel::Opened => {}
+                FromTunnel::NotOpened => {
+                    health.record_tcp_error();
+                    break;
+                }
+                FromTunnel::Data(chunk) => {
+                    if writer.write_all(&chunk).await.is_err() {
+                        health.record_tcp_error();
+                        break;
+                    }
+                    health.record_tcp_ok();
+                }
+                FromTunnel::End => break,
+            },
         }
     }
     let _ = writer.shutdown().await;
@@ -915,7 +1036,7 @@ mod tests {
             0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
             b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
         ];
-        let key = dns_question_key(&query).expect("key");
+        let key = dns_cache_key(&query).expect("key");
         let mut answer = vec![0u8; 12];
         answer[5] = 1;
         answer[7] = 1;
@@ -928,15 +1049,87 @@ mod tests {
         cache.insert(key.clone(), zero, now);
         assert!(cache.get(&key, now).is_none());
         cache.insert(key.clone(), answer.clone(), now);
-        assert_eq!(cache.get(&key, now), Some(answer));
+        assert_eq!(cache.get(&key, now), Some((answer, false)));
         let hit = cache
             .get(&key, now + std::time::Duration::from_secs(20))
             .unwrap();
-        assert_eq!(dns_answer_ttl(&hit), Some(10));
+        assert_eq!(dns_answer_ttl(&hit.0), Some(10));
+        let late = cache.get(&key, now + std::time::Duration::from_secs(23));
+        assert!(late.unwrap().1, "due for a refresh");
         assert_eq!(
             cache.get(&key, now + std::time::Duration::from_secs(31)),
             None
         );
+    }
+
+    /// A query for `www.a.tr` of `kind`, followed by `rest` (such as an EDNS record).
+    fn query_for(name: &[u8; 3], kind: u8, rest: &[u8]) -> Vec<u8> {
+        let mut query = vec![
+            7,
+            7,
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            u8::from(!rest.is_empty()),
+            3,
+        ];
+        query.extend_from_slice(name);
+        query.extend_from_slice(&[1, b'a', 2, b't', b'r', 0, 0, kind, 0, 1]);
+        query.extend_from_slice(rest);
+        query
+    }
+
+    #[test]
+    fn cache_key_separates_what_changes_the_answer() {
+        let edns = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0];
+        let plain = dns_cache_key(&query_for(b"www", 1, &[]));
+        assert!(plain.is_some());
+        assert_eq!(plain, dns_cache_key(&query_for(b"wWW", 1, &[])));
+        assert_ne!(plain, dns_cache_key(&query_for(b"www", 28, &[])));
+        assert_ne!(plain, dns_cache_key(&query_for(b"www", 1, &edns)));
+        // Type 65 (HTTPS) is the letter A as a byte and must not turn into type 97.
+        assert_ne!(
+            dns_cache_key(&query_for(b"www", 65, &[])),
+            dns_cache_key(&query_for(b"www", 97, &[]))
+        );
+        let mut response = query_for(b"www", 1, &[]);
+        response[2] |= 0x80;
+        assert_eq!(dns_cache_key(&response), None);
+    }
+
+    #[test]
+    fn missing_records_are_kept_only_as_long_as_the_zone_allows() {
+        let query = query_for(b"www", 65, &[]);
+        let key = dns_cache_key(&query).unwrap();
+        let mut empty = query.clone();
+        empty[2] = 0x81;
+        empty[3] = 0x80;
+        assert_eq!(dns_answer_ttl(&empty), None);
+        // SOA in the authority section: lifetime 900, minimum 120.
+        let mut answer = empty.clone();
+        answer[9] = 1;
+        answer.extend_from_slice(&[0xC0, 12, 0, 6, 0, 1, 0, 0, 3, 132, 0, 22, 0, 0]);
+        answer.extend_from_slice(&[0; 16]);
+        answer.extend_from_slice(&120u32.to_be_bytes());
+        assert_eq!(dns_answer_ttl(&answer), Some(120));
+        let now = std::time::Instant::now();
+        let mut cache = DnsCache::new();
+        cache.insert(key.clone(), empty, now);
+        assert!(cache.get(&key, now).is_none());
+        // No such name (3) is kept, a server failure (2) is not.
+        answer[3] = 0x82;
+        cache.insert(key.clone(), answer.clone(), now);
+        assert!(cache.get(&key, now).is_none());
+        answer[3] = 0x83;
+        cache.insert(key.clone(), answer, now);
+        assert!(cache.get(&key, now).is_some());
+        assert!(cache.get(&key, now + Duration::from_secs(121)).is_none());
     }
 
     #[test]

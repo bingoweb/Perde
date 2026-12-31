@@ -4,12 +4,13 @@ use crate::auth;
 use crate::wire::FragmentStream;
 use futures_util::{SinkExt, StreamExt};
 use perde_core::crypto::SessionCipher;
+use perde_core::flow;
 use perde_core::frame::{Frame, FrameKind, open_payload};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -21,6 +22,9 @@ pub const CHUNK_SIZE: usize = 32_768;
 /// Frames kept for an application that reads slower than the tunnel delivers
 /// (at most 32 MiB per stream). A stream that falls further behind is closed.
 pub const STREAM_BUFFER_FRAMES: usize = 1024;
+
+/// Transfer frames waiting for the way to the relay.
+const BULK_QUEUE: usize = 4;
 
 /// Timeout for connecting and for the tunnel handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -285,6 +289,7 @@ pub fn build_tls_config() -> Result<rustls::ClientConfig, TunnelError> {
 
 enum Command {
     Frame(Frame),
+    Ping,
     Shutdown,
 }
 
@@ -294,13 +299,17 @@ type StreamSenders = Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>;
 
 /// One authenticated tunnel to the relay.
 pub struct Tunnel {
+    /// Transfers: Data, Pad and Close, in order.
     cmd_tx: mpsc::Sender<Command>,
+    /// Open, DNS and reports, which overtake transfers.
+    urgent_tx: mpsc::Sender<Command>,
     streams: Arc<StreamSenders>,
     open_waiters: Arc<OpenWaiters>,
     dns_waiters: Arc<DnsWaiters>,
     counters: Arc<Counters>,
     next_id: AtomicU32,
     closed: Arc<AtomicBool>,
+    early_data: bool,
     endpoint: String,
     tls: TlsInfo,
     local_port: u16,
@@ -422,13 +431,13 @@ impl Tunnel {
         )
     }
 
-    /// Queue a command. A full queue (a large upload in progress) is waited for:
-    /// refusing would fail every new page and DNS lookup during the upload.
+    /// Queue a command ahead of transfers. A full queue is waited for: refusing
+    /// would fail every new page and DNS lookup during a large upload.
     async fn send_command(&self, command: Command) -> Result<(), TunnelError> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(TunnelError::Closed);
         }
-        tokio::time::timeout(CONNECT_TIMEOUT, self.cmd_tx.send(command))
+        tokio::time::timeout(CONNECT_TIMEOUT, self.urgent_tx.send(command))
             .await
             .map_err(|_| TunnelError::Timeout("send"))?
             .map_err(|_| TunnelError::Closed)
@@ -443,8 +452,36 @@ impl Tunnel {
         id
     }
 
-    /// Open a TCP stream through the relay.
+    /// True when the relay accepts data before it has reached the target.
+    #[must_use]
+    pub fn early_data(&self) -> bool {
+        self.early_data
+    }
+
+    /// Open a TCP stream through the relay and wait until the target is reached.
     pub async fn open_tcp(&self, host: &str, port: u16) -> Result<TcpStreamHandle, TunnelError> {
+        let mut handle = self.request_open(host, port).await?;
+        match tokio::time::timeout(OPEN_TIMEOUT, handle.opened()).await {
+            Ok(true) => Ok(handle),
+            Ok(false) => Err(handle
+                .refused
+                .take()
+                .map_or(TunnelError::Closed, TunnelError::OpenRefused)),
+            Err(_) => Err(TunnelError::Timeout("open")),
+        }
+    }
+
+    /// Open a TCP stream that can carry data at once, which saves one round trip.
+    /// A refusal shows up as the end of the stream (`TcpStreamHandle::refused`).
+    pub async fn open_early(&self, host: &str, port: u16) -> Result<TcpStreamHandle, TunnelError> {
+        if self.early_data {
+            self.request_open(host, port).await
+        } else {
+            self.open_tcp(host, port).await
+        }
+    }
+
+    async fn request_open(&self, host: &str, port: u16) -> Result<TcpStreamHandle, TunnelError> {
         let stream_id = self.next_stream_id();
         let (wait_tx, wait_rx) = oneshot::channel();
         self.open_waiters
@@ -468,39 +505,17 @@ impl Tunnel {
                 .remove(&stream_id);
             return Err(err);
         }
-        let Ok(Ok(result)) = tokio::time::timeout(OPEN_TIMEOUT, wait_rx).await else {
-            self.open_waiters
-                .lock()
-                .expect("open waiters lock")
-                .remove(&stream_id);
-            self.streams
-                .lock()
-                .expect("streams lock")
-                .remove(&stream_id);
-            let _ = self.cmd_tx.try_send(Command::Frame(Frame::new(
-                FrameKind::Close,
-                stream_id,
-                vec![],
-            )));
-            return Err(TunnelError::Timeout("open"));
-        };
-        match result {
-            Ok(()) => Ok(TcpStreamHandle {
-                stream_id,
-                cmd_tx: self.cmd_tx.clone(),
-                data_rx,
-                counters: Arc::clone(&self.counters),
-                data_frames: AtomicU32::new(0),
-                write_closed: false,
-            }),
-            Err(reason) => {
-                self.streams
-                    .lock()
-                    .expect("streams lock")
-                    .remove(&stream_id);
-                Err(TunnelError::OpenRefused(reason))
-            }
-        }
+        Ok(TcpStreamHandle {
+            stream_id,
+            cmd_tx: self.cmd_tx.clone(),
+            urgent_tx: self.urgent_tx.clone(),
+            data_rx,
+            opening: Some(wait_rx),
+            refused: None,
+            counters: Arc::clone(&self.counters),
+            data_frames: AtomicU32::new(0),
+            write_closed: false,
+        })
     }
 
     /// Resolve a raw DNS query through the relay.
@@ -543,7 +558,7 @@ impl Tunnel {
     /// Close the tunnel and stop its tasks.
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::Relaxed) {
-            let _ = self.cmd_tx.try_send(Command::Shutdown);
+            let _ = self.urgent_tx.try_send(Command::Shutdown);
         }
     }
 }
@@ -559,7 +574,11 @@ impl Drop for Tunnel {
 pub struct TcpStreamHandle {
     stream_id: u32,
     cmd_tx: mpsc::Sender<Command>,
+    urgent_tx: mpsc::Sender<Command>,
     data_rx: mpsc::Receiver<Vec<u8>>,
+    /// The relay's answer to the Open frame, until it has arrived.
+    opening: Option<oneshot::Receiver<Result<(), String>>>,
+    refused: Option<String>,
     counters: Arc<Counters>,
     data_frames: AtomicU32,
     write_closed: bool,
@@ -612,8 +631,41 @@ impl TcpStreamHandle {
         Ok(())
     }
 
+    /// Wait for the relay's answer to the Open frame; false when there is no stream.
+    /// Can be cancelled and called again.
+    pub async fn opened(&mut self) -> bool {
+        let Some(waiter) = &mut self.opening else {
+            return self.refused.is_none();
+        };
+        let answer = waiter.await;
+        self.opening = None;
+        match answer {
+            Ok(Ok(())) => true,
+            Ok(Err(reason)) => {
+                self.refused = Some(reason);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// True once the relay has reached the target.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.opening.is_none() && self.refused.is_none()
+    }
+
+    /// Why the relay could not reach the target, if it could not.
+    #[must_use]
+    pub fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
+    }
+
     /// Receive the next chunk from the target; `None` when the stream closed.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        if !self.opened().await {
+            return None;
+        }
         self.data_rx.recv().await
     }
 
@@ -634,7 +686,8 @@ impl TcpStreamHandle {
         if self.write_closed {
             return;
         }
-        let _ = self.cmd_tx.try_send(Command::Frame(Frame::new(
+        // An abandoned stream: what still waits in the queue is of no use to anyone.
+        let _ = self.urgent_tx.try_send(Command::Frame(Frame::new(
             FrameKind::Close,
             self.stream_id,
             Vec::new(),
@@ -704,6 +757,7 @@ where
         .await
         .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
     let reply = recv_frame(&mut ws, CONNECT_TIMEOUT, "handshake").await?;
+    let early_data = reply.payload.first() == Some(&perde_core::FEATURES);
     match reply.kind {
         FrameKind::AuthOk => {}
         FrameKind::AuthFail => return Err(TunnelError::AuthFailed),
@@ -714,45 +768,78 @@ where
     let closed = Arc::new(AtomicBool::new(false));
     let writer_closed = Arc::clone(&closed);
     let (mut sink, mut source) = ws.split();
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(256);
+    // Kept short: whatever waits here delays the first bytes of every other stream.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(BULK_QUEUE);
+    let (urgent_tx, mut urgent_rx) = mpsc::channel::<Command>(256);
+    let mut receiver = flow::Receiver::default();
+    if early_data {
+        // Tells the relay that this client reports, so it may limit its transfers.
+        let _ = urgent_tx.try_send(Command::Frame(flow::report(receiver.total())));
+    }
+    // Only the latest total counts, so a report never waits in a queue nor gets lost.
+    let report_due = Arc::new(AtomicU64::new(0));
+    let writer_due = Arc::clone(&report_due);
+    let sender = Arc::new(Mutex::new(flow::Sender::default()));
+    let writer_flow = Arc::clone(&sender);
+    // Wakes the writer: a report is due, or one has arrived and the way is free.
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let writer_wake = Arc::clone(&wake);
     let mut writer_cipher = SessionCipher::client(token, &challenge.payload);
 
     tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
         heartbeat.tick().await;
+        let mut held = None;
         loop {
             if writer_closed.load(Ordering::Acquire) {
                 break;
             }
-            let command = tokio::select! {
-                Some(cmd)=cmd_rx.recv()=>cmd,
-                _=heartbeat.tick()=>{
-                    if !matches!(tokio::time::timeout(CONNECT_TIMEOUT,sink.send(Message::Ping(Default::default()))).await,Ok(Ok(()))){break;}
-                    continue;
+            let may_send = writer_flow.lock().expect("flow lock").may_send();
+            let due = writer_due.swap(0, Ordering::Relaxed);
+            let command = if due > 0 {
+                Command::Frame(flow::report(due))
+            } else if let Ok(urgent) = urgent_rx.try_recv() {
+                urgent
+            } else if let Some(command) = held.take() {
+                command
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = heartbeat.tick() => Command::Ping,
+                    Some(urgent) = urgent_rx.recv() => urgent,
+                    Some(command) = cmd_rx.recv(), if may_send => {
+                        // Its Open may have been queued a moment ago and has to
+                        // leave first, so look at the urgent queue once more.
+                        held = Some(command);
+                        continue;
+                    }
+                    () = writer_wake.notified() => continue,
                 }
             };
-            match command {
+            let message = match command {
                 Command::Frame(frame) => {
+                    if frame.kind == FrameKind::Data {
+                        let mut flow = writer_flow.lock().expect("flow lock");
+                        flow.sent(frame.payload.len(), Instant::now());
+                    }
                     // Every frame after the handshake is sealed with the end-to-end key,
                     // so Cloudflare and the network path see only ciphertext.
                     let Ok(bytes) = writer_cipher.seal(&frame) else {
                         continue;
                     };
-                    if !matches!(
-                        tokio::time::timeout(
-                            CONNECT_TIMEOUT,
-                            sink.send(Message::Binary(bytes.into()))
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    ) {
-                        break;
-                    }
+                    Message::Binary(bytes.into())
                 }
+                Command::Ping => Message::Ping(Default::default()),
                 Command::Shutdown => {
                     let _ = sink.close().await;
                     break;
                 }
+            };
+            if !matches!(
+                tokio::time::timeout(CONNECT_TIMEOUT, sink.send(message)).await,
+                Ok(Ok(()))
+            ) {
+                break;
             }
         }
         writer_closed.store(true, Ordering::Release);
@@ -810,8 +897,25 @@ where
                         let _ =
                             waiter.send(Err(String::from_utf8_lossy(&frame.payload).into_owned()));
                     }
+                    streams
+                        .lock()
+                        .expect("streams lock")
+                        .remove(&frame.stream_id);
+                }
+                FrameKind::Report => {
+                    if let Some(total) = flow::parse_report(&frame.payload) {
+                        let mut flow = sender.lock().expect("flow lock");
+                        flow.reported(total, Instant::now());
+                        wake.notify_one();
+                    }
                 }
                 FrameKind::Data => {
+                    if let Some(report) = receiver.arrived(frame.payload.len())
+                        && early_data
+                    {
+                        report_due.store(report, Ordering::Relaxed);
+                        wake.notify_one();
+                    }
                     let mut active = streams.lock().expect("streams lock");
                     if active
                         .get(&frame.stream_id)
@@ -821,6 +925,10 @@ where
                     }
                 }
                 FrameKind::Close => {
+                    open_waiters
+                        .lock()
+                        .expect("open waiters lock")
+                        .remove(&frame.stream_id);
                     streams
                         .lock()
                         .expect("streams lock")
@@ -847,12 +955,14 @@ where
 
     Ok(Tunnel {
         cmd_tx,
+        urgent_tx,
         streams,
         open_waiters,
         dns_waiters,
         counters,
         next_id: AtomicU32::new(1),
         closed,
+        early_data,
         endpoint: endpoint.to_owned(),
         tls,
         local_port,
@@ -866,8 +976,11 @@ mod tests {
         let (cmd_tx, mut rx) = mpsc::channel(64);
         let handle = TcpStreamHandle {
             stream_id: 1,
+            urgent_tx: cmd_tx.clone(),
             cmd_tx,
             data_rx: mpsc::channel(64).1,
+            opening: None,
+            refused: None,
             counters: Arc::new(Counters::new()),
             data_frames: AtomicU32::new(0),
             write_closed: false,
@@ -1080,6 +1193,7 @@ mod tests {
             .try_send(Command::Frame(Frame::new(FrameKind::Pad, 0, Vec::new())))
             .unwrap();
         let tunnel = Tunnel {
+            urgent_tx: cmd_tx.clone(),
             cmd_tx,
             streams: Arc::default(),
             open_waiters: Arc::default(),
@@ -1087,6 +1201,7 @@ mod tests {
             counters: Arc::new(Counters::new()),
             next_id: AtomicU32::new(1),
             closed: Arc::new(AtomicBool::new(false)),
+            early_data: false,
             endpoint: String::new(),
             tls: TlsInfo::default(),
             local_port: 0,
@@ -1195,6 +1310,7 @@ mod tests {
                 rx,
                 tx,
                 Arc::new(crate::health::TrafficHealth::new()),
+                Arc::default(),
             ));
             tokio::task::yield_now().await;
             bridge.abort();

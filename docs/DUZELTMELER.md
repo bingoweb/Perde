@@ -192,3 +192,41 @@ Sürüm: 0.1.10 (31 Aralık 2026). Yöntem kararı: ADR-0009.
 Canlı denemede tünel koparılınca bağlantı 9 saniyede geri geldi, bu sürede sızıntı olmadı. Büyük bir indirme sürerken bir web isteği 5,7 saniye bekledi. İkisi de `docs/HIZ-PLANI.md` kapsamındadır. Kurulum dosyasının kendisi ve oturum açılışında başlama denenmedi.
 
 Sürüm derlemesi artık Windows testleri geçmeden başlamaz. Önceden yalnız Linux kapısı şart koşuluyordu.
+
+# Perde 0.1.11 düzeltme kaydı
+
+Sürüm: 0.1.11 (31 Aralık 2026). Yöntem kararı: ADR-0010. Ölçümler: `docs/HIZ-PLANI.md`.
+
+## 1. Büyük aktarım sürerken her şey bekliyordu (yüksek)
+
+- **Sorun:** İndirme sürerken küçük bir web isteği 3,6 saniye, yükleme sürerken 6,8 saniye bekliyordu.
+- **Kök neden:** Tek bağlantıda sıra vardı ama sınır yoktu. İki uçtaki kuyruklar ve yoldaki tamponlar megabaytlarca veriyle doluyor, sonra gelen her istek bunun arkasında kalıyordu.
+- **Yapılan değişiklik:** Alan uç ne kadar veri aldığını bildirir, gönderen uç yolda yalnız gereken kadar veri tutar. Bağlantı açma ve DNS öne geçer.
+- **Etkilenen dosyalar:** `perde-core/src/flow.rs` (yeni), `frame.rs`, `server.rs`, `tunnel.rs`
+- **Test sonucu:** 70 ms gidiş dönüşlü taklit hatta indirme sırasında 4586 ms'den 188 ms'ye, yükleme sırasında 8101 ms'den 238 ms'ye indi; hız değişmedi. Gecikmesi oynayan hatta ilk sürüm hızı düşürüyordu; oynamayı ölçen denetimle hız korundu.
+- **Kalan riskler:** Gerçek bir kablosuz hatta denenmedi, yalnız taklit edildi.
+
+## 2. Her yeni bağlantı bir gidiş dönüş boşa bekliyordu (orta)
+
+- **Sorun:** Sayfa açılışındaki her yeni bağlantı 60–70 ms geç başlıyordu.
+- **Kök neden:** İstemci, sunucunun hedefe ulaştığını duymadan veri yollamıyordu. Sunucu da erken gelen veriyi vazgeçme sayıyordu.
+- **Yapılan değişiklik:** İlk veri hemen yollanır, sunucu hedefe bağlanınca iletir. Hedefe ulaşılamazsa bağlantı kapanır ve eskisi gibi hata sayılır.
+- **Etkilenen dosyalar:** `tunnel.rs`, `bridge.rs`, `server.rs`
+- **Test sonucu:** Taklit hatta 141 ms'den 79 ms'ye indi. Bağımsız inceleme, hızlı başlayan bir yüklemenin takıldığını buldu; hata testle yakalanıp düzeltildi.
+- **Kalan riskler:** Bilinen yok.
+
+## 3. DNS önbelleği az iş görüyordu (orta)
+
+- **Sorun:** Önbellek her yeniden bağlanmada sıfırlanıyordu. "Kayıt yok" yanıtlarını ve ek bilgi (EDNS) taşıyan sorguları hiç saklamıyordu. Aynı anda gelen aynı sorgular ayrı ayrı soruluyordu.
+- **Yapılan değişiklik:** Önbellek program açık kaldıkça korunur, bu yanıtları da alan adının izin verdiği süre kadar saklar. Süresi dolmak üzere olan kayıt, kullanılınca arka planda yenilenir. Aynı sorgular tek sorguda birleşir. Sunucu, kaybolan DNS paketini bir kez daha yollar.
+- **Etkilenen dosyalar:** `bridge.rs`, `app.rs`, `relay.rs`
+- **Test sonucu:** Gerçek sunucu koduyla yapılan testte üç aynı sorgu ve yeniden bağlanmadan sonraki dördüncüsü DNS sunucusuna tek kez gitti.
+- **Kalan riskler:** Windows'un kendi DNS önbelleği de olduğu için günlük kullanımdaki kazanç ölçülmedi.
+
+## 4. Yanlış yazılan seçenek programı açıyordu (orta)
+
+- **Sorun:** Tanınmayan bir seçenekle çalıştırılan program normal açılıyor, yönetici yetkisi alıp bağlanıyor ve oturum açma görevini kendi yerine yönlendiriyordu.
+- **Yapılan değişiklik:** Tanınmayan seçenekte program hata yazıp çıkar.
+- **Etkilenen dosyalar:** `main.rs`
+- **Test sonucu:** Derlenen programla denendi; çıkış kodu 2, pencere açılmadı.
+- **Kalan riskler:** Bilinen yok.

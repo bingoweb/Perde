@@ -10,6 +10,7 @@ pub mod elevation;
 pub mod health;
 pub mod killswitch;
 pub mod model;
+pub mod speed;
 pub mod text;
 pub mod tunnel;
 pub mod update;
@@ -170,7 +171,16 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
         println!("perde --duman: capture running for {seconds}s on bridge port {bridge_port}");
         let bridge_tunnel = std::sync::Arc::clone(&tunnel);
         let bridge = tokio::spawn(async move {
-            crate::bridge::run(listeners, bridge_tunnel, ports, dns_rx, inject_tx, health).await;
+            crate::bridge::run(
+                listeners,
+                bridge_tunnel,
+                ports,
+                dns_rx,
+                inject_tx,
+                health,
+                std::sync::Arc::default(),
+            )
+            .await;
         });
         let started = tokio::time::Instant::now();
         let mut next_report = 5u64;
