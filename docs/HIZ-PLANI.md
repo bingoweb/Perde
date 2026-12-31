@@ -10,14 +10,16 @@ Oyunlar, sesli görüşme ve `ping` komutu tünelden geçmez; Perde bunların yo
 
 | Ölçüm (ortanca) | 0.1.10 | 0.1.11 |
 |---|---|---|
-| Küçük web isteği, doğrudan | 54 ms | – |
-| Küçük web isteği, tünel boşta | 140 ms | yayından sonra ölçülecek |
-| Aynı istek, indirme sürerken | 3596 ms | yayından sonra ölçülecek |
-| Aynı istek, yükleme sürerken | 6754 ms | yayından sonra ölçülecek |
-| DNS, boşta | 67 ms | yayından sonra ölçülecek |
-| DNS, indirme sürerken | 1897 ms | yayından sonra ölçülecek |
-| DNS, yükleme sürerken | 4036 ms | yayından sonra ölçülecek |
-| İndirme / yükleme hızı | 52,9 / 13,2 Mbit/s | yayından sonra ölçülecek |
+| Küçük web isteği, doğrudan | 54 ms | 56 ms |
+| Küçük web isteği, tünel boşta | 140 ms | 73 ms |
+| Aynı istek, indirme sürerken | 3596 ms | 221 ms |
+| Aynı istek, yükleme sürerken | 6754 ms | 231 ms |
+| DNS, boşta | 67 ms | 59 ms |
+| DNS, indirme sürerken | 1897 ms | 190 ms |
+| DNS, yükleme sürerken | 4036 ms | 211 ms |
+| İndirme / yükleme hızı | 52,9 / 13,2 Mbit/s | 52,9 / 13,6 Mbit/s |
+
+Her satır, aynı bilgisayar ve hatta 31 Aralık 2026'da yapılan tek ölçümün ortancasıdır (20 istek). Ölçüm tünelden yapıldı; yakalama katmanı dahil değildir.
 
 ## Adımlar
 
