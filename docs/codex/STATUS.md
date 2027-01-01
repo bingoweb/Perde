@@ -49,7 +49,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [-] 2.4 — Version 0.1.2 release note and docs (superseded: every release since has its own note)
 - [x] [C] 2.11 — 0.1.13: güvenlik taramasında bulunan açıklar
 - [x] [C] 2.12 — 0.1.14: yeni el sıkışmanın istemci yanı
-- [x] [C] 2.13 — 0.1.15: penceredeki yenilenmeyen çerçeve sayacı kaldırıldı
+- [~] [C] 2.13 — 0.1.15: penceredeki yenilenmeyen çerçeve sayacı kaldırıldı — [~] visual check pending (Claude)
 
 ## User queue
 
@@ -65,6 +65,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-01 — Claude, 2.13 released: 0.1.15 (3a8b400; ci, modern, release green; installer test 17/17; healthz 0.1.15; seven assets). The installed 0.1.14 reconnected by itself after the relay restart (public IP is the server's). Not on the PC yet, so the window has not been looked at.
 - 2027-01-01 — Claude, 2.13 (0.1.15, user: "Kaldır"): the window's second line drops the frame counter, which was never repainted, and writes "TLS 1.3". Test red then green; gate `Hepsi geçti.` (142 client lib tests), Linux clippy clean. Display text only, so no elevated live test.
   Self-review — usability: the line holds only what stays true; Turkish: release note reread; correctness: both formats pinned by one test; security: nothing touched.
 - 2027-01-01 — Claude, 2.12: 0.1.14 installed on the user's PC with Setup (upgrade from 0.1.8, user approved): file matches the release, connected in 2.6 s, settings copy without the token, watchdog running, logon task renewed. Seen: the window's frame counter is not repainted while it stays open.
