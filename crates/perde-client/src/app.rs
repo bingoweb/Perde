@@ -12,6 +12,7 @@ use crate::standby::{self, Standby};
 use crate::tunnel::{Tunnel, TunnelError};
 use crate::watchdog;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,17 @@ pub fn retry_delay(failures: u32) -> Duration {
 pub enum AppEvent {
     Connected(Arc<Tunnel>),
     Failed(String),
+}
+
+/// How an attempt to hand over to an installed update ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    /// The successor runs; this process has to end.
+    Done,
+    /// The block could not be put in place, so nothing was started.
+    Postponed,
+    /// The successor did not start.
+    Failed,
 }
 
 /// Why web and DNS traffic handling could not start.
@@ -139,6 +151,10 @@ pub struct App {
     /// Silence the next tunnel is allowed before it gets a rival.
     patience: Duration,
     traffic: Option<Traffic>,
+    /// Set by the update check once a newer release is downloaded.
+    update_staged: Arc<AtomicBool>,
+    /// A release that did not start is not tried again by this process.
+    update_rejected: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Running capture + bridge for the lifetime of one connected tunnel.
@@ -174,6 +190,8 @@ impl App {
             connected_at: None,
             patience: standby::PATIENCE,
             traffic: None,
+            update_staged: Arc::default(),
+            update_rejected: Arc::default(),
         }
     }
 
@@ -255,43 +273,135 @@ impl App {
     }
 
     /// Startup hook: install the logon task when the config is complete, connect,
-    /// and block outbound traffic until the tunnel is up.
-    pub fn start(&mut self) {
+    /// and block outbound traffic until the tunnel is up. With `connect` false the
+    /// client stays as the user left it before an update: disconnected.
+    pub fn start(&mut self, connect: bool) {
         let _ = autostart::reconcile(self.wants_autostart());
         // Without the watchdog a crash would leave the kill switch to nobody.
         let _ = watchdog::spawn(std::process::id());
         std::thread::spawn(killswitch::clean_legacy_until_done);
-        if self.config_complete() {
+        if connect && self.config_complete() {
             self.connect();
         } else {
             self.sync_kill_switch();
         }
-        // Daily signed update check in the background; failures are ignored.
+        // Signed update check in the background; the window installs what it
+        // downloads. One that could not be installed is fetched again later.
+        let staged = Arc::clone(&self.update_staged);
+        let rejected = Arc::clone(&self.update_rejected);
         let runtime = self.rt().handle().clone();
         runtime.spawn(async move {
             let mut last_checked: Option<std::time::SystemTime> = None;
             loop {
                 let now = std::time::SystemTime::now();
-                if crate::update::check_due(last_checked, now) {
+                if !staged.load(Ordering::Acquire) && crate::update::check_due(last_checked, now) {
                     last_checked = Some(now);
-                    let check = tokio::task::spawn_blocking(|| {
-                        crate::update::check_for_update(
+                    let skip = rejected.lock().ok().and_then(|version| version.clone());
+                    let done = tokio::task::spawn_blocking(move || {
+                        let found = crate::update::check_for_update(
                             env!("CARGO_PKG_VERSION"),
                             crate::update::MANIFEST_URL,
-                        )
+                        );
+                        // No word when the release cannot be asked for: that is
+                        // the ordinary state of a computer that is offline.
+                        match found {
+                            Ok(Some(release)) if skip.as_deref() != Some(release.version()) => {
+                                let dir = crate::update::update_dir();
+                                crate::update::stage_update(&dir, &release)
+                                    .inspect_err(|err| crate::update::note_failure(err))
+                                    .is_ok()
+                            }
+                            _ => false,
+                        }
                     })
                     .await;
-                    if let Ok(Ok(Some(manifest))) = check {
-                        let dir = crate::update::update_dir();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            crate::update::stage_update(&dir, &manifest)
-                        })
-                        .await;
+                    if matches!(done, Ok(true)) {
+                        staged.store(true, Ordering::Release);
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                // Short steps: after the computer slept, the check is soon due.
+                tokio::time::sleep(std::time::Duration::from_mins(1)).await;
             }
         });
+    }
+
+    /// True once, when a downloaded release waits to be installed. While the
+    /// user is `busy` it keeps waiting.
+    pub fn take_update(&self, busy: bool) -> bool {
+        !busy && self.update_staged.swap(false, Ordering::AcqRel)
+    }
+
+    /// Never install `version` again in this process, not even one the check
+    /// downloaded once more in the meantime.
+    pub fn reject_update(&self, version: String) {
+        if let Ok(mut rejected) = self.update_rejected.lock() {
+            *rejected = Some(version);
+        }
+        self.update_staged.store(false, Ordering::Release);
+    }
+
+    /// Whether the user wants to be connected, established or not.
+    #[must_use]
+    pub fn wants_connection(&self) -> bool {
+        self.wants_connected
+    }
+
+    /// Give way to an installed update, started by `successor`. When it cannot
+    /// take over, `revert` puts this version back and the client carries on.
+    pub fn switch_to_update(
+        &mut self,
+        successor: impl FnOnce() -> bool,
+        revert: impl FnOnce(),
+    ) -> Switch {
+        if !self.hand_over() {
+            revert();
+            return Switch::Postponed;
+        }
+        if successor() {
+            self.release();
+            return Switch::Done;
+        }
+        // Before connecting again: the block permits the program at its own path.
+        revert();
+        self.take_back();
+        Switch::Failed
+    }
+
+    /// Make way for the updated Perde: the capture and the tunnel close and, while
+    /// a connection is wanted, the block stays until the new one connects. False
+    /// when that block could not be put in place.
+    fn hand_over(&mut self) -> bool {
+        if self.wants_connected {
+            self.model.apply(Event::Failed);
+            self.model.apply(Event::ConnectRequested);
+            self.sync_kill_switch();
+            if !self.kill_switch.verified() {
+                self.fail_attempt();
+                return false;
+            }
+        }
+        self.drop_link();
+        true
+    }
+
+    /// The updated Perde did not start: it may have changed the filters, so set
+    /// them again and connect.
+    fn take_back(&mut self) {
+        self.kill_switch.forget();
+        if self.wants_connected {
+            self.model.apply(Event::Failed);
+            self.connect();
+        } else {
+            self.sync_kill_switch();
+        }
+    }
+
+    /// The updated Perde runs: tell the watchdog to leave the block to it.
+    fn release(&mut self) {
+        watchdog::mark_clean_exit();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 
     fn sync_kill_switch(&mut self) {
@@ -860,8 +970,103 @@ mod tests {
     fn start_brings_up_the_watchdog_and_blocks_before_connecting() {
         crate::trace::begin();
         let mut app = App::new(complete_config());
-        app.start();
+        app.start(true);
         assert_eq!(crate::trace::take(), ["watchdog", "wanted", "Block"]);
+    }
+
+    #[test]
+    fn start_can_leave_the_client_disconnected() {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        app.start(false);
+        assert_eq!(app.state(), ConnectionState::Disconnected);
+        assert!(!app.wants_connection());
+        assert_eq!(crate::trace::take(), ["watchdog", "unwanted", "Open"]);
+    }
+
+    fn switch(app: &mut App, starts: bool) -> Switch {
+        app.switch_to_update(
+            || {
+                crate::trace::note("successor");
+                starts
+            },
+            || crate::trace::note("revert"),
+        )
+    }
+
+    #[test]
+    fn handing_over_to_an_update_keeps_the_block_until_the_successor_runs() {
+        let mut app = connected_app();
+        assert_eq!(switch(&mut app, true), Switch::Done);
+        // Blocked before the capture stops; nothing opens; clean only once the
+        // successor runs.
+        assert_eq!(
+            crate::trace::take(),
+            ["wanted", "Block", "drop", "successor", "clean"]
+        );
+    }
+
+    #[test]
+    fn a_successor_that_does_not_start_gets_the_block_set_again() {
+        let mut app = connected_app();
+        assert_eq!(switch(&mut app, false), Switch::Failed);
+        assert_eq!(app.state(), ConnectionState::Connecting);
+        // The successor may have opened the way, so the block is put in place
+        // again, and only after the old program is back at its path.
+        assert_eq!(
+            crate::trace::take(),
+            [
+                "wanted",
+                "Block",
+                "drop",
+                "successor",
+                "revert",
+                "wanted",
+                "Block"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_update_is_not_handed_over_without_the_block() {
+        let mut app = connected_app();
+        crate::trace::policy_works(false);
+        assert_eq!(switch(&mut app, true), Switch::Postponed);
+        let calls = crate::trace::take();
+        assert!(calls.contains(&"revert".to_owned()));
+        assert!(!calls.contains(&"successor".to_owned()));
+        assert!(!calls.contains(&"drop".to_owned()));
+        assert_eq!(app.state(), ConnectionState::Error);
+    }
+
+    #[test]
+    fn a_disconnected_client_hands_over_without_blocking() {
+        crate::trace::begin();
+        let mut app = App::new(complete_config());
+        assert_eq!(switch(&mut app, false), Switch::Failed);
+        assert_eq!(
+            crate::trace::take(),
+            ["successor", "revert", "unwanted", "Open"]
+        );
+        assert_eq!(app.state(), ConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn a_rejected_release_is_dropped_even_when_downloaded_again() {
+        let app = App::new(complete_config());
+        app.update_staged.store(true, Ordering::Release);
+        app.reject_update("9.9.9".to_owned());
+        assert!(!app.take_update(false));
+    }
+
+    #[test]
+    fn a_downloaded_update_is_installed_once_and_waits_while_busy() {
+        let app = App::new(complete_config());
+        assert!(!app.take_update(false));
+        app.update_staged.store(true, Ordering::Release);
+        assert!(!app.take_update(true));
+        assert!(app.take_update(false));
+        assert!(!app.take_update(false));
     }
 
     #[test]
@@ -916,7 +1121,7 @@ mod tests {
         let mut app = App::new(complete_config());
         // Without the desktop entry point enabling execution, sync does not touch
         // the firewall, so the applied flag stays false.
-        app.start();
+        app.start(true);
         assert_eq!(app.state(), ConnectionState::Connecting);
         assert!(!app.kill_switch().applied());
         app.disconnect();

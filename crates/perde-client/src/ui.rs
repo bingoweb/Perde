@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod platform {
 
-    use crate::app::App;
+    use crate::app::{App, Switch};
     use crate::config::{self, Config, validate};
     use crate::model::ConnectionState;
     use crate::text;
@@ -160,6 +160,8 @@ mod platform {
         fonts: Fonts,
         check_kill: bool,
         check_auto: bool,
+        /// Held while this is the running Perde.
+        instance: Option<Instance>,
     }
 
     thread_local! {
@@ -693,6 +695,67 @@ mod platform {
         }
     }
 
+    /// True while the window is on the screen, not in the tray or minimised.
+    fn window_open(hwnd: HWND) -> bool {
+        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+    }
+
+    fn revert(installed: crate::update::Installed) {
+        if let Err(err) = installed.revert() {
+            crate::update::note_failure(&err);
+        }
+    }
+
+    /// Install the downloaded release now and hand over to it.
+    fn install_update(hwnd: HWND) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        // A failure here is tried again after the next check.
+        let installed =
+            match crate::update::apply_pending_update(&crate::update::update_dir(), &exe) {
+                Ok(Some(installed)) => installed,
+                Ok(None) => return,
+                Err(err) => return crate::update::note_failure(&err),
+            };
+        let Some(mut ui) = take_ui() else {
+            return revert(installed);
+        };
+        let open = window_open(hwnd);
+        let shown = unsafe { IsWindowVisible(hwnd) } != 0;
+        // The old window must not stand frozen beside the new one.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        if let Some(mut tray) = ui.tray.take() {
+            tray.remove();
+        }
+        // The successor must find the instance free.
+        ui.instance = None;
+        let args = crate::successor_args(open, ui.app.wants_connection());
+        let version = installed.version.clone();
+        let switch = ui.app.switch_to_update(
+            || crate::handover::start_successor(&exe, &args),
+            || revert(installed),
+        );
+        if switch == Switch::Done {
+            crate::update::clear_failure();
+            unsafe { DestroyWindow(hwnd) };
+            return;
+        }
+        if switch == Switch::Failed {
+            crate::update::note_failure(&format!("{version} did not start"));
+            ui.app.reject_update(version);
+        }
+        // This version is still in memory and carries on.
+        ui.instance = claim_single_instance();
+        ui.tray = Tray::new(hwnd, ui.tooltip);
+        if shown {
+            unsafe { ShowWindow(hwnd, SW_SHOW) };
+        }
+        refresh_tray(&mut ui);
+        UI.with(|cell| *cell.borrow_mut() = Some(ui));
+        invalidate(hwnd);
+    }
+
     // TrackPopupMenu pumps messages and DestroyWindow sends WM_DESTROY
     // synchronously. Neither may run inside a mutable borrow of UI.
     fn show_menu(hwnd: HWND) {
@@ -797,17 +860,22 @@ mod platform {
             }
             WM_TIMER => {
                 if wparam == TIMER_POLL {
-                    let changed = with_ui(|ui| {
-                        if ui.app.poll() {
+                    let (changed, update) = with_ui(|ui| {
+                        let changed = ui.app.poll();
+                        if changed {
                             refresh_tray(ui);
-                            true
-                        } else {
-                            false
                         }
+                        // A half-typed setting is never thrown away for an update.
+                        let typing = ui.screen == Screen::Settings
+                            && unsafe { IsWindowVisible(ui.hwnd) } != 0;
+                        (changed, ui.app.take_update(typing))
                     })
-                    .unwrap_or(false);
+                    .unwrap_or_default();
                     if changed {
                         invalidate(hwnd);
+                    }
+                    if update {
+                        install_update(hwnd);
                     }
                 }
                 0
@@ -954,30 +1022,46 @@ mod platform {
 
     /// Start the desktop application and block until it exits.
     pub fn run() {
-        let Some(instance) = claim_single_instance() else {
+        let Some(mut instance) = claim_single_instance() else {
             return;
         };
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let in_tray = args.iter().any(|arg| arg == crate::TRAY_FLAG);
+        let offline = args.iter().any(|arg| arg == crate::OFFLINE_FLAG);
+        let mut rejected = None;
         if let Ok(exe) = std::env::current_exe() {
             match crate::update::apply_pending_update(&crate::update::update_dir(), &exe) {
-                Ok(false) => {}
-                Ok(true) => {
+                Ok(None) => {}
+                Ok(Some(installed)) => {
                     // This process still runs the old code: hand over to the new file.
                     drop(instance);
-                    let started = std::process::Command::new(&exe)
-                        .arg(crate::elevation::ELEVATED_FLAG)
-                        .spawn();
-                    if started.is_err() {
-                        show_error(text::ERROR_UPDATE);
+                    let args = crate::successor_args(!in_tray, !offline);
+                    if crate::handover::start_successor(&exe, &args) {
+                        crate::update::clear_failure();
+                        return;
                     }
-                    return;
+                    // Put the working version back and carry on with it.
+                    crate::update::note_failure(&format!("{} did not start", installed.version));
+                    rejected = Some(installed.version.clone());
+                    revert(installed);
+                    let Some(again) = claim_single_instance() else {
+                        return;
+                    };
+                    instance = again;
                 }
-                Err(_) => show_error(text::ERROR_UPDATE),
+                Err(err) => {
+                    crate::update::note_failure(&err);
+                    show_error(text::ERROR_UPDATE);
+                }
             }
         }
         let config = config::load();
         let config_default_kill = config.kill_switch;
         let config_default_auto = config.auto_start;
         let app = App::new(config);
+        if let Some(version) = rejected {
+            app.reject_update(version);
+        }
         let tooltip = app.state().tooltip();
         unsafe {
             let module = GetModuleHandleW(null());
@@ -1050,6 +1134,7 @@ mod platform {
                     fonts,
                     check_kill: config_default_kill,
                     check_auto: config_default_auto,
+                    instance: Some(instance),
                 });
             });
             crate::autostart::set_execution_enabled(true);
@@ -1058,15 +1143,22 @@ mod platform {
             // A copy outside Program Files can no longer start by itself: say so once.
             let autostart_lost = crate::autostart::drop_unsafe_task()
                 && !std::env::current_exe().is_ok_and(|exe| crate::autostart::may_start(&exe));
-            with_ui(|ui| {
-                ui.app.start();
+            let tray_missing = with_ui(|ui| {
+                ui.app.start(!offline);
                 refresh_tray(ui);
-            });
+                ui.tray.as_ref().is_none_or(|tray| !tray.shown())
+            })
+            .unwrap_or(true);
+            // The watchdog runs and the filters are set: a predecessor may leave.
+            crate::handover::announce_ready();
             // Explorer runs without administrator rights; let its broadcast through.
             ChangeWindowMessageFilterEx(hwnd, taskbar_created(), MSGFLT_ALLOW, null_mut());
             SetTimer(hwnd, TIMER_POLL, 100, None);
-            ShowWindow(hwnd, SW_SHOW);
-            UpdateWindow(hwnd);
+            // Without a tray icon a hidden window could never be reached again.
+            if !in_tray || tray_missing {
+                ShowWindow(hwnd, SW_SHOW);
+                UpdateWindow(hwnd);
+            }
             if autostart_lost {
                 show_error(text::ERROR_STARTUP_MOVED);
             }

@@ -298,3 +298,16 @@ Sürüm: 0.1.15 (1 Ocak 2027).
 - **Etkilenen dosyalar:** `app.rs`
 - **Test sonucu:** `the_connected_line_names_the_server_and_the_tls_version_only` eski kodla kaldı, yenisiyle geçti.
 - **Kalan riskler:** Bilinen yok.
+
+# Perde 0.1.16 düzeltme kaydı
+
+Sürüm: 0.1.16 (1 Ocak 2027). Yöntem kararı: ADR-0013.
+
+## 1. Yeni sürüm bir iki gün geç kuruluyordu (orta)
+
+- **Sorun:** Perde yeni sürümü günde bir kez denetliyor, indirdiğini ancak bir sonraki açılışta kuruyordu.
+- **Kök neden:** Güncelleme yalnız açılışta uygulanacak biçimde yazılmıştı.
+- **Yapılan değişiklik:** Beş dakikada bir denetlenir, indirilen sürüm hemen kurulur ve Perde kendini yeniden başlatır. Koruma engeli yeni süreç bağlanana kadar kalır. Yeni süreç açılamazsa eski dosyalar geri konur, koruma kuralları yeniden yazılır ve eski sürüm sürer. Dosyaları değiştirmeyen bir sürüm yeniden başlatma istemez.
+- **Etkilenen dosyalar:** `update.rs`, `app.rs`, `ui.rs`, `lib.rs`, `main.rs`, `handover.rs` (yeni), `killswitch.rs`, `tray.rs`
+- **Test sonucu:** `a_new_release_is_noticed_within_minutes` ve `a_release_with_the_same_files_asks_for_no_restart` eski kodla kaldı, yenisiyle geçti. Devir sırasında engelin kalması, açılamayan sürümde engelin yeniden yazılması ve dosyaların geri konması ayrı testlerle geçti.
+- **Kalan riskler:** Güncelleme anında bağlantı birkaç saniye kesilir; süren indirme ve görüşmeler kopabilir. Windows'un kurulu uygulamalar listesindeki sürüm numarası eski kalır.

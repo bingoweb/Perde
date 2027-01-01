@@ -29,5 +29,5 @@ Sürümler GitHub Releases'e imzalı olarak yayımlanır (herkese açık depoda 
 
 ## Durum
 
-2026-12-29'da kullanıcı onayıyla kabul edildi.
+2026-12-29'da kullanıcı onayıyla kabul edildi. 2027-01-01: istemcinin denetim ve kurulum zamanı ADR-0013 ile değişti.
 

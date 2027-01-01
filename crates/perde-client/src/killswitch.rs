@@ -259,6 +259,12 @@ impl KillSwitch {
         !self.uncertain
     }
 
+    /// Another process may have changed the filters: set them again at the next
+    /// sync instead of trusting what this one set last.
+    pub fn forget(&mut self) {
+        self.applied = None;
+    }
+
     /// Apply the policy for `state` with the real filters.
     pub fn sync(&mut self, state: ConnectionState) -> bool {
         #[cfg(test)]

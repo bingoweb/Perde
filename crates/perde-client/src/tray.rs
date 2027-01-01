@@ -98,6 +98,12 @@ mod platform {
             self.added = ok != 0;
         }
 
+        /// False when Windows did not take the icon.
+        #[must_use]
+        pub fn shown(&self) -> bool {
+            self.added
+        }
+
         /// Update the tooltip text.
         pub fn set_tooltip(&self, tooltip: &str) {
             if !self.added {

@@ -20,6 +20,8 @@ pub mod watchdog;
 pub mod wfp;
 pub mod wire;
 
+#[cfg(windows)]
+pub mod handover;
 pub mod tray;
 pub mod ui;
 
@@ -75,6 +77,31 @@ pub const WINDOW_HEIGHT: i32 = 230;
 pub const MARGIN: i32 = 24;
 /// Height of the primary button.
 pub const BUTTON_HEIGHT: i32 = 40;
+
+/// Started by an update while the window was closed: stay in the tray.
+pub const TRAY_FLAG: &str = "--tepsi";
+/// Started by an update after the user had disconnected: stay disconnected.
+pub const OFFLINE_FLAG: &str = "--kopuk";
+
+/// True for the options the window program itself is started with.
+#[must_use]
+pub fn is_window_option(arg: &str) -> bool {
+    [elevation::ELEVATED_FLAG, TRAY_FLAG, OFFLINE_FLAG].contains(&arg)
+}
+
+/// Options for the Perde that takes over after an update: what the user left
+/// closed or disconnected stays so.
+#[must_use]
+pub fn successor_args(window_open: bool, wants_connection: bool) -> Vec<&'static str> {
+    let mut args = vec![elevation::ELEVATED_FLAG];
+    if !window_open {
+        args.push(TRAY_FLAG);
+    }
+    if !wants_connection {
+        args.push(OFFLINE_FLAG);
+    }
+    args
+}
 
 /// Start the desktop application and block until it exits.
 #[cfg(windows)]
@@ -540,6 +567,22 @@ fn process_usage() -> (u64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_successor_keeps_what_the_user_left() {
+        assert_eq!(successor_args(true, true), ["--elevated"]);
+        assert_eq!(successor_args(false, true), ["--elevated", "--tepsi"]);
+        assert_eq!(
+            successor_args(false, false),
+            ["--elevated", "--tepsi", "--kopuk"]
+        );
+        assert!(
+            successor_args(false, false)
+                .into_iter()
+                .all(is_window_option)
+        );
+        assert!(!is_window_option("--kaldir"));
+    }
 
     /// Perde once shipped as a console program and opened a black window.
     #[test]

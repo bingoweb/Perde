@@ -1,7 +1,8 @@
 //! Signed automatic update: checks the latest GitHub Release manifest, verifies the
 //! Ed25519 signature with the embedded public key, downloads each file to the
-//! `update` folder beside the program with a SHA-256 check, and applies it on the
-//! next start.
+//! `update` folder beside the program with a SHA-256 check. The window installs
+//! it at once and restarts Perde. What could not be installed is tried again after
+//! the next check and at the next start.
 
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -18,8 +19,8 @@ pub const UPDATE_PUBLIC_KEY: &str = "igG+sOUC7evbIoPcuAkkD4Ca+H0jT600Bxad/Z35HFw
 pub const MANIFEST_URL: &str =
     "https://github.com/bingoweb/Perde/releases/latest/download/manifest.json";
 
-/// Interval between automatic update checks (once a day).
-pub const CHECK_INTERVAL: Duration = Duration::from_hours(24);
+/// Interval between automatic update checks: a release is installed within minutes.
+pub const CHECK_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Files a Windows update consists of.
 pub const WINDOWS_FILES: [&str; 3] = ["perde-client.exe", "WinDivert.dll", "WinDivert64.sys"];
@@ -145,6 +146,68 @@ pub struct SignedRelease {
     signature: String,
 }
 
+impl SignedRelease {
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.manifest.version
+    }
+}
+
+/// An update whose files are in place and can still be taken back.
+#[derive(Debug)]
+pub struct Installed {
+    pub version: String,
+    /// Destination, kept previous file, and whether there was one.
+    swapped: Vec<(PathBuf, PathBuf, bool)>,
+}
+
+impl Installed {
+    /// Put the previous files back. A new one is moved aside, not deleted: the
+    /// successor's watchdog may still run it.
+    pub fn revert(self) -> Result<(), UpdateError> {
+        let mut failures = Vec::new();
+        for (dest, backup, existed) in self.swapped.into_iter().rev() {
+            if let Err(err) = put_back(&dest, &backup, existed) {
+                failures.push(format!("{}: {err}", dest.display()));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("revert failed: {failures:?}"))
+        }
+    }
+}
+
+fn put_back(dest: &Path, backup: &Path, existed: bool) -> std::io::Result<()> {
+    if dest.try_exists()? {
+        let mut aside = dest.as_os_str().to_owned();
+        aside.push(".failed");
+        let _ = std::fs::remove_file(&aside);
+        std::fs::rename(dest, &aside)?;
+    }
+    if existed {
+        std::fs::rename(backup, dest)?;
+    }
+    Ok(())
+}
+
+/// Where the reason of a failed update is kept.
+fn failure_note() -> PathBuf {
+    crate::watchdog::state_dir().join("update-error.txt")
+}
+
+/// Keep why an update was not installed, for the next diagnosis.
+pub fn note_failure(reason: &str) {
+    let _ = std::fs::create_dir_all(crate::watchdog::state_dir());
+    let _ = std::fs::write(failure_note(), reason);
+}
+
+/// A later update worked: an old reason would only mislead.
+pub fn clear_failure() {
+    let _ = std::fs::remove_file(failure_note());
+}
+
 /// Fetch the manifest and its signature, verify the signature and return the
 /// manifest only when its version is newer than `current_version`.
 pub fn check_for_update(
@@ -222,14 +285,19 @@ pub fn has_pending_update(dir: &Path) -> bool {
         .all(|name| dir.join(name).is_file())
 }
 
-pub fn apply_pending_update(dir: &Path, current_exe: &Path) -> Result<bool, UpdateError> {
+/// Put a staged release in place of the running program; `None` when there is
+/// none that would change a file.
+pub fn apply_pending_update(
+    dir: &Path,
+    current_exe: &Path,
+) -> Result<Option<Installed>, UpdateError> {
     apply_signed(dir, current_exe, UPDATE_PUBLIC_KEY)
 }
 
-fn apply_signed(dir: &Path, current: &Path, key: &str) -> Result<bool, UpdateError> {
+fn apply_signed(dir: &Path, current: &Path, key: &str) -> Result<Option<Installed>, UpdateError> {
     use std::fs;
     if !has_pending_update(dir) || !current.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let root = current.parent().ok_or("missing install directory")?;
     let raw = fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())?;
@@ -239,7 +307,7 @@ fn apply_signed(dir: &Path, current: &Path, key: &str) -> Result<bool, UpdateErr
     }
     let manifest = parse_manifest(std::str::from_utf8(&raw).map_err(|e| e.to_string())?)?;
     if !is_newer(env!("CARGO_PKG_VERSION"), &manifest.version) {
-        return Ok(false);
+        return Ok(None);
     }
     let mut replacements = Vec::new();
     for name in WINDOWS_FILES {
@@ -262,6 +330,11 @@ fn apply_signed(dir: &Path, current: &Path, key: &str) -> Result<bool, UpdateErr
             root.join(format!("{name}.old"))
         };
         replacements.push((dest, backup, bytes));
+    }
+    if replacements.is_empty() {
+        // A restart would change nothing, and the next check would ask for it again.
+        discard(dir);
+        return Ok(None);
     }
     // Prepare verified bytes on the installation volume before moving originals.
     let temp = root.join(format!(".perde-{}", std::process::id()));
@@ -306,14 +379,26 @@ fn apply_signed(dir: &Path, current: &Path, key: &str) -> Result<bool, UpdateErr
             "update failed: {err}, restore failures: {failures:?}"
         ));
     }
-    let _ = fs::remove_file(dir.join("manifest.json.sig"));
-    for name in WINDOWS_FILES.into_iter().chain(["manifest.json"]) {
-        let _ = fs::remove_file(dir.join(name));
-    }
-    Ok(true)
+    discard(dir);
+    let swapped = moved
+        .into_iter()
+        .map(|(dest, backup, existed)| (dest.clone(), backup.clone(), existed))
+        .collect();
+    Ok(Some(Installed {
+        version: manifest.version,
+        swapped,
+    }))
 }
 
-/// Daily check helper: true when `last_checked` is older than [`CHECK_INTERVAL`].
+/// Remove a staged update, the commit marker first.
+fn discard(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join("manifest.json.sig"));
+    for name in WINDOWS_FILES.into_iter().chain(["manifest.json"]) {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// Check helper: true when `last_checked` is older than [`CHECK_INTERVAL`].
 #[must_use]
 pub fn check_due(last_checked: Option<SystemTime>, now: SystemTime) -> bool {
     match last_checked {
@@ -400,12 +485,66 @@ mod tests {
     }
 
     #[test]
-    fn check_is_due_once_a_day() {
+    fn a_new_release_is_noticed_within_minutes() {
         let now = SystemTime::now();
         assert!(check_due(None, now));
         assert!(!check_due(Some(now), now));
-        assert!(!check_due(Some(now - Duration::from_secs(3600)), now));
-        assert!(check_due(Some(now - Duration::from_hours(24)), now));
+        assert!(!check_due(Some(now - Duration::from_mins(4)), now));
+        assert!(check_due(Some(now - Duration::from_mins(5)), now));
+    }
+
+    /// A successor that does not start must leave the working version behind.
+    #[test]
+    fn an_update_can_be_taken_back() {
+        let base = std::env::temp_dir().join(format!("perde-update-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("staged");
+        let work = base.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        for name in WINDOWS_FILES {
+            std::fs::write(dir.join(name), b"new").unwrap();
+        }
+        let exe = work.join("perde-client.exe");
+        std::fs::write(&exe, b"old-exe").unwrap();
+        std::fs::write(work.join("WinDivert.dll"), b"old-dll").unwrap();
+        let key = seal(&dir);
+        let installed = apply_signed(&dir, &exe, &key).unwrap().unwrap();
+        assert_eq!(installed.version, "99.1.1");
+        installed.revert().unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-exe");
+        assert_eq!(
+            std::fs::read(work.join("WinDivert.dll")).unwrap(),
+            b"old-dll"
+        );
+        // There was no driver before, so none stays.
+        assert!(!work.join("WinDivert64.sys").exists());
+        assert_eq!(
+            std::fs::read(work.join("perde-client.exe.failed")).unwrap(),
+            b"new"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An update is installed at once by restarting, so a release that changes
+    /// no file must not ask for one: it would repeat for ever.
+    #[test]
+    fn a_release_with_the_same_files_asks_for_no_restart() {
+        let base = std::env::temp_dir().join(format!("perde-update-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("staged");
+        let work = base.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        for name in WINDOWS_FILES {
+            std::fs::write(dir.join(name), name).unwrap();
+            std::fs::write(work.join(name), name).unwrap();
+        }
+        let key = seal(&dir);
+        let exe = work.join("perde-client.exe");
+        assert!(apply_signed(&dir, &exe, &key).unwrap().is_none());
+        assert!(!has_pending_update(&dir));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn seal(dir: &Path) -> String {
@@ -436,7 +575,7 @@ mod tests {
         seal(&dir);
         assert!(has_pending_update(&dir));
         let missing_exe = dir.join("work").join("perde-client.exe");
-        assert!(!apply_pending_update(&dir, &missing_exe).unwrap());
+        assert!(apply_pending_update(&dir, &missing_exe).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -468,7 +607,7 @@ mod tests {
             b"old-dll"
         );
         std::fs::remove_dir(blocked).unwrap();
-        assert!(apply_signed(&dir, &exe, &key).unwrap());
+        assert!(apply_signed(&dir, &exe, &key).unwrap().is_some());
         assert_eq!(std::fs::read(&exe).unwrap(), b"new-exe");
         assert_eq!(
             std::fs::read(work.join("perde-client.old.exe")).unwrap(),
@@ -487,7 +626,7 @@ mod tests {
         std::fs::write(dir.join("perde-client.exe"), b"newer-exe").unwrap();
         std::fs::write(dir.join("WinDivert.dll"), b"newer-dll").unwrap();
         std::fs::write(dir.join("WinDivert64.sys"), b"newer-sys").unwrap();
-        assert!(apply_signed(&dir, &exe, &seal(&dir)).unwrap());
+        assert!(apply_signed(&dir, &exe, &seal(&dir)).unwrap().is_some());
         assert_eq!(std::fs::read(&exe).unwrap(), b"newer-exe");
         assert_eq!(
             std::fs::read(work.join("perde-client.old.exe")).unwrap(),

@@ -76,7 +76,7 @@ fn main() {
     if let Some(option) = args
         .iter()
         .skip(1)
-        .find(|arg| arg.starts_with("--") && *arg != perde_client::elevation::ELEVATED_FLAG)
+        .find(|arg| arg.starts_with("--") && !perde_client::is_window_option(arg))
     {
         attach_console();
         eprintln!("perde: unknown option {option} (known: {OPTIONS})");
