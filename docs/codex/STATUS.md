@@ -51,6 +51,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.12 — 0.1.14: yeni el sıkışmanın istemci yanı
 - [x] [C] 2.13 — 0.1.15: penceredeki yenilenmeyen çerçeve sayacı kaldırıldı
 - [x] [C] 2.14 — 0.1.16: güncelleme gelir gelmez kurulur
+- [x] [C] 2.15 — 0.1.18: kurulum kilitli sürücü dosyasında durmuyor
 
 ## User queue
 
@@ -66,6 +67,9 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-01 — Claude, 2.15 (0.1.18): Setup left an upgrade half done when Perde had been connected: Windows keeps `WinDivert64.sys` loaded and locked, and Setup replaced it although unchanged. It now skips a driver whose SHA-256 matches (`Differs` in `perde.iss`). Red then green with a small Setup using the same rule (locked file: exit 5 → 0; different and missing files still installed); `kurulum-denemesi.ps1` upgrades with the driver file held open. Gate `Hepsi geçti.`
+  The PC runs 0.1.17 (user approved a remote install; one-off elevated task, rollback prepared but not needed; back on the tunnel within seconds). All three binaries match the release, but Setup ended with code 5 as above, so Windows' app list still says 0.1.14.
+  Self-review — usability: an upgrade no longer ends in an error; Turkish: release note reread; correctness: same, different and missing file tried; security: an unreadable or different driver is still replaced.
 - 2027-01-01 — Claude, 2.14 released: 0.1.16 (bb0d53c; ci and release green, modern red on `handover.rs`) and 0.1.17 (0c90afc; ci, modern, release green; installer test 17/17; healthz 0.1.17; seven assets). The PC runs the installed 0.1.15 (old behaviour: applies a download at its next start); installing was asked, not answered yet.
 - 2027-01-01 — Claude, 2.14 (0.1.16, user: "güncelleme gelir gelmez yüklenmeli"): checks every 5 min, installs the downloaded release at once and hands over under the kill switch; a successor that does not start gets the old files back and the block set again, and is not retried (ADR-0013, `handover.rs`). Gate `Hepsi geçti.` (155 client lib tests), Linux clippy clean. Independent review: fix first (a stale filter cache could leave traffic unprotected after a failed successor), fixed, then ship.
   Live (user approved, elevated, portable copy labelled 0.1.14 against the published 0.1.15): installed ~8 s after start while connected, 0 leaks in 73 probes, the old process left after the 20 s fallback (0.1.15 sends no ready word). Window closed to tray, so 0.1.15 refused `--tepsi`: files put back, reconnected under the block within 1 s, 0 leaks in 56 probes. Restarting the installed Perde afterwards applied its already downloaded 0.1.15; its window checked (2.13: no frame counter). Not seen live: the ready word (first with the release after 0.1.16), the rebuilt tray icon.

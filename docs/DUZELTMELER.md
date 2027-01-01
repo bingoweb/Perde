@@ -311,3 +311,16 @@ Sürüm: 0.1.16 (1 Ocak 2027). Yöntem kararı: ADR-0013.
 - **Etkilenen dosyalar:** `update.rs`, `app.rs`, `ui.rs`, `lib.rs`, `main.rs`, `handover.rs` (yeni), `killswitch.rs`, `tray.rs`
 - **Test sonucu:** `a_new_release_is_noticed_within_minutes` ve `a_release_with_the_same_files_asks_for_no_restart` eski kodla kaldı, yenisiyle geçti. Devir sırasında engelin kalması, açılamayan sürümde engelin yeniden yazılması ve dosyaların geri konması ayrı testlerle geçti.
 - **Kalan riskler:** Güncelleme anında bağlantı birkaç saniye kesilir; süren indirme ve görüşmeler kopabilir. Windows'un kurulu uygulamalar listesindeki sürüm numarası eski kalır.
+
+# Perde 0.1.18 düzeltme kaydı
+
+Sürüm: 0.1.18 (1 Ocak 2027).
+
+## 1. Kurulum dosyası yükseltmede yarıda kalıyordu (yüksek)
+
+- **Sorun:** Perde bağlandıktan sonra çalıştırılan kurulum "Erişim engellendi" hatasıyla duruyordu. 0.1.17 kurulurken gerçek bilgisayarda görüldü (çıkış kodu 5).
+- **Kök neden:** Windows, Perde kapansa da `WinDivert64.sys` sürücüsünü yüklü ve dosyasını kilitli tutar. Kurulum, içeriği aynı olan bu dosyayı yine de değiştirmeye çalışıyordu. Yayın hattında tünel kurulmadığı için sürücü yüklenmiyor, hata görünmüyordu.
+- **Yapılan değişiklik:** Kurulu sürücünün özeti paketteki dosyayla aynıysa dosyaya dokunulmaz.
+- **Etkilenen dosyalar:** `installer/perde.iss`, `scripts/kurulum-denemesi.ps1`
+- **Test sonucu:** Aynı kuralla derlenen küçük bir kurulumda kilitli dosya eski hâlde 5, yeni hâlde 0 koduyla bitti; farklı ve eksik dosya doğru kuruldu. `kurulum-denemesi.ps1` yükseltmeyi artık kilitli sürücü dosyasıyla yapar.
+- **Kalan riskler:** İleride sürücünün kendisi değişirse dosya yine kilitli olabilir; o sürümde ayrıca ele alınmalıdır.

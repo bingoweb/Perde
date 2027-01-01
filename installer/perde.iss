@@ -57,7 +57,9 @@ Name: "desktopicon"; Description: "Masaüstünde kısayol oluştur"; GroupDescri
 [Files]
 Source: "{#SourceDir}\target\release\perde-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#WindivertDir}\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#WindivertDir}\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion
+; Windows keeps the driver loaded, and its file locked, after Perde has stopped.
+; An unchanged driver is therefore left alone instead of failing the upgrade.
+Source: "{#WindivertDir}\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion; Check: Differs('WinDivert64.sys', '{#GetSHA256OfFile(SourcePath + "\" + WindivertDir + "\WinDivert64.sys")}')
 Source: "{#WindivertDir}\LICENSE"; DestDir: "{app}"; DestName: "WinDivert-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
@@ -80,6 +82,21 @@ Type: filesandordirs; Name: "{commonappdata}\Perde"
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+// True when the installed file is missing, unreadable or not the one in this Setup.
+function Differs(Name, Hash: String): Boolean;
+var
+  Path: String;
+begin
+  Result := True;
+  Path := ExpandConstant('{app}\') + Name;
+  if FileExists(Path) then
+  try
+    Result := CompareText(GetSHA256OfFile(Path), Hash) <> 0;
+  except
+    Log('Could not read ' + Path + ': ' + GetExceptionMessage);
+  end;
+end;
+
 // Any user may create folders in ProgramData: a link planted there is not followed.
 function IsLink(Path: String): Boolean;
 var

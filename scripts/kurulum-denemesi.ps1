@@ -31,7 +31,12 @@ Assert-That (-not $old.HasExited) 'yayındaki sürüm açıldı'
 schtasks /Create /TN Perde /TR 'C:\Users\Public\perde-client.exe' /SC ONLOGON /RL HIGHEST /F | Out-Null
 Assert-That ($LASTEXITCODE -eq 0) 'başka klasörü gösteren bir oturum açma görevi kuruldu'
 
-Invoke-Setup $Setup @()
+# Once Perde has connected, Windows keeps the driver file locked after it stops.
+# No tunnel comes up here, so the lock is made by hand.
+$driver = [IO.File]::Open("$app/WinDivert64.sys", 'Open', 'Read', 'Read')
+try { Invoke-Setup $Setup @() } finally { $driver.Dispose() }
+$shipped = Join-Path $PSScriptRoot '../crates/perde-client/resources/windivert/WinDivert64.sys'
+Assert-That ((Get-FileHash "$app/WinDivert64.sys").Hash -eq (Get-FileHash $shipped).Hash) 'kilitli sürücü dosyası yükseltmeyi durdurmadı'
 Assert-That ($old.HasExited) 'yükseltme çalışan sürümü durdurdu'
 Assert-That (-not (Get-Process perde-client -ErrorAction SilentlyContinue)) 'gözcü süreç de kapandı'
 $task = (Get-ScheduledTask -TaskName Perde).Actions.Execute
