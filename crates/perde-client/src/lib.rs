@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod capture;
 pub mod config;
 pub mod elevation;
+pub mod handover;
 pub mod health;
 pub mod killswitch;
 pub mod model;
@@ -20,8 +21,6 @@ pub mod watchdog;
 pub mod wfp;
 pub mod wire;
 
-#[cfg(windows)]
-pub mod handover;
 pub mod tray;
 pub mod ui;
 
