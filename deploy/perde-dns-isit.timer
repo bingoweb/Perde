@@ -1,0 +1,8 @@
+[Unit]
+Description=Perde DNS: keep common zones and names in the cache
+
+[Timer]
+OnUnitInactiveSec=3h
+
+[Install]
+WantedBy=timers.target

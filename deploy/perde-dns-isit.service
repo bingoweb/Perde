@@ -1,0 +1,12 @@
+[Unit]
+Description=Perde DNS: keep common zones and names in the cache
+After=unbound.service
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/dig @127.0.0.1 -p 5335 +noall +tries=1 +time=3 -f /etc/unbound/perde-isit.txt
+DynamicUser=yes
+ProtectHome=yes
+PrivateDevices=yes
+IPAddressDeny=any
+IPAddressAllow=localhost

@@ -1,0 +1,46 @@
+com NS
+net NS
+org NS
+tr NS
+com.tr NS
+gov.tr NS
+edu.tr NS
+k12.tr NS
+org.tr NS
+io NS
+dev NS
+app NS
+ai NS
+co NS
+me NS
+tv NS
+gg NS
+info NS
+rs NS
+cloudflare.com NS
+google.com NS
+googleapis.com NS
+gstatic.com NS
+microsoft.com NS
+akamai.net NS
+akamaiedge.net NS
+edgekey.net NS
+akadns.net NS
+trafficmanager.net NS
+azureedge.net NS
+cloudfront.net NS
+amazonaws.com NS
+awsdns-01.com NS
+fastly.net NS
+fbcdn.net NS
+meb.gov.tr NS
+eba.gov.tr NS
+turkiye.gov.tr NS
+www.google.com
+www.youtube.com
+i.ytimg.com
+fonts.googleapis.com
+fonts.gstatic.com
+cdn.jsdelivr.net
+cdnjs.cloudflare.com
+github.com

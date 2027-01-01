@@ -10,7 +10,7 @@ if ! dpkg -s unbound dns-root-data >/dev/null 2>&1; then
   # Masked, so that the package does not start with its own settings first.
   systemctl mask unbound.service unbound-resolvconf.service
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends unbound unbound-anchor dns-root-data
+  apt-get install -y -qq --no-install-recommends unbound unbound-anchor dns-root-data bind9-dnsutils
   systemctl unmask unbound.service
 fi
 [ -s /var/lib/unbound/root.key ] || /usr/libexec/unbound-helper root_trust_anchor_update
@@ -24,14 +24,19 @@ install -m 0644 unbound-perde.conf /etc/unbound/unbound.conf.d/perde.conf
 install -m 0644 perde-dns-yedek.conf /etc/unbound/perde-yedek.conf
 install -m 0644 perde-dns-yedek.service /etc/systemd/system/perde-dns-yedek.service
 install -d /etc/systemd/system/unbound.service.d
-printf '[Service]\nRestart=always\nRestartSec=1\nMemoryMax=1G\n' > /etc/systemd/system/unbound.service.d/perde.conf
+install -m 0644 unbound-perde.service.conf /etc/systemd/system/unbound.service.d/perde.conf
+install -m 0644 perde-isit.txt /etc/unbound/perde-isit.txt
+install -m 0644 perde-dns-isit.service perde-dns-isit.timer /etc/systemd/system/
 unbound-checkconf
 unbound-checkconf /etc/unbound/perde-yedek.conf
 
 systemctl daemon-reload
-systemctl enable unbound.service perde-dns-yedek.service
-systemctl restart unbound.service perde-dns-yedek.service
+systemctl enable unbound.service perde-dns-yedek.service perde-dns-isit.timer
+systemctl restart perde-dns-yedek.service
+systemctl restart unbound.service
+systemctl restart perde-dns-isit.timer
 sleep 2
+rm -f /var/lib/unbound/izleyici.rpz # the list of 0.1.21
 for port in 5335 5336; do
   dig +time=5 +tries=2 @127.0.0.1 -p "$port" example.com | grep -q 'status: NOERROR'
 done

@@ -389,3 +389,28 @@ Sürüm: 0.1.21 (1 Ocak 2027). Yöntem kararı: ADR-0014.
 ## Perde dışında yapılan
 
 Tarayıcılar WebRTC ile ev adresini gösteriyordu; bu trafik (UDP) Perde'nin kapsamı dışında. Bilgisayarda Chrome'a `WebRtcIPHandling=disable_non_proxied_udp` ilkesi, Edge'e DNS dışındaki UDP'yi kapatan "Edge WebRTC ev adresi sizintisi" güvenlik duvarı kuralı eklendi. İki tarayıcıda da ev adresi artık görünmüyor. Tarayıcıdaki görüntülü görüşmeler bu yüzden TCP'ye düşer ya da kurulamaz. Diğer programların UDP trafiği doğrudan çıkmaya devam eder.
+
+# Perde 0.1.22 düzeltme kaydı
+
+Sürüm: 0.1.22 (1 Ocak 2027). Ayrıntı: ADR-0014, "0.1.22 ekleri".
+
+## 1. Çözücü yeniden başlayınca ve kısa ömürlü adlarda yavaştı (orta)
+
+- **Sorun:** 0.1.21 için yazılan 35–40 ms, önbelleği kısmen dolu çözücünün değeriydi. Yeni başlamış çözücüde ortanca 88 ms, en yavaş 350 ms ölçüldü.
+- **Yapılan değişiklik:** 50 ms sınırı ve üç günlük yedek yanıt, hızlı sunucuların seçilmesi, yeniden başlamada korunan önbellek, üç saatte bir ısıtma.
+- **Etkilenen dosyalar:** `deploy/`
+- **Test sonucu:** Yan yana ölçüm `docs/HIZ-PLANI.md` içinde; 60 adda hata yok. Yeniden başlatmadan önce 27 ms süren ad, sonra 0 ms.
+- **Kalan riskler:** Adresi yeni değişmiş bir site kısa süre eski adresle denenebilir. `cache-min-ttl` alan sahibinin istediğinden uzun saklar (en çok 2 dakika).
+
+## 2. Google açılışta ev adresini ve tünelin adını görüyordu (düşük)
+
+- **Sorun:** Tünelin adı her açılışta Cloudflare ile Google'a aynı anda soruluyordu.
+- **Yapılan değişiklik:** Google yalnız Cloudflare 400 ms içinde yanıt vermezse sorulur.
+- **Etkilenen dosyalar:** `tunnel.rs`
+- **Test sonucu:** `the_second_dns_service_is_asked_only_when_the_first_is_late` geçti.
+- **Kalan riskler:** Cloudflare yavaşsa Google yine sorulur; Cloudflare'e ulaşılamıyorsa açılış 0,4 saniye uzar.
+
+## 3. Çözücünün yetkileri genişti (düşük)
+
+- **Yapılan değişiklik:** Servis yalnız gereken klasörlere yazar, bellek dökümü almaz; ev ağı adresi döndüren adlar ayıklanır.
+- **Test sonucu:** Çözücü kısıtlarla açıldı; 192.168.1.1 döndüren bir ad boş yanıt aldı, DNSSEC'i bozuk ad reddedildi.

@@ -11,10 +11,18 @@ Sunucu, DNS sorgularını şifresiz olarak 1.1.1.1'e soruyordu. Tünelin önünd
 ## Karar
 
 - Sunucuda Unbound çalışır ve yalnız makinenin içinden erişilir. Alan adını kök bölgeden başlayarak kendisi çözer, DNSSEC'i doğrular, her sunucuya yalnız gereken kısmı sorar ve sorguları kaydetmez.
-- Reklam ve izleme adları HaGeZi Light listesiyle çözülmez. İstisnalar sunucudaki `/etc/unbound/perde-izin.rpz` dosyasındadır.
+- Reklam ve izleme adları HaGeZi Normal listesiyle (0.1.21: Light) çözülmez. İstisnalar sunucudaki `/etc/unbound/perde-izin.rpz` dosyasındadır.
 - Unbound çalışmıyorsa sorgular Quad9'a TLS ile gider. Unbound'un yavaş kalması yedeği çalıştırmaz.
 - İstemci tünelin adını ECH (RFC 9849) ile şifreler. Anahtar DoH ile alınır, tünel açıkken 20 dakikada bir yenilenir.
 - Sunucu anahtarı reddederse yenisi alınır. Bağlantı yalnız şifresiz adla kurulabiliyorsa bir saat eski yöntem (parçalama) kullanılır.
+
+### 0.1.22 ekleri
+
+- Son üç günde sorulan ad 50 ms içinde yanıtlanır: sunucusu yetişirse yeni, yetişmezse son bilinen adresle. Kısa ömürlü kayıtlar en az 2 dakika saklanır. Bedeli: adresi az önce değişmiş bir site kısa süre eski adresle açılmaya çalışılabilir.
+- Önbellek, çözücü yeniden başlarken yalnız bellekte (`/run`) saklanır; sorulan adlar diske yazılmaz. Makine kapanınca silinir.
+- Yaygın bölgeler (`com`, `tr` gibi) üç saatte bir sorulur ki ilk ziyaretler de kısalsın.
+- Herkese açık bir ad ev ağındaki bir aygıtı gösteremez (DNS rebinding). İstisna: `taylansoylu.tech`.
+- İstemci tünelin adını önce yalnız Cloudflare'e sorar; Google 400 ms sonra devreye girer.
 
 ## Seçenekler
 

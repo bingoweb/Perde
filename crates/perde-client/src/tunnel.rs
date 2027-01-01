@@ -225,6 +225,16 @@ pub fn parse_doh_answers(body: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
 /// DNS-over-HTTPS services reached by address. While the kill switch blocks, the
 /// system resolver is blocked as well, so a second service stands in for the first.
 const DOH_SERVICES: [&str; 2] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
+/// The first service carries the tunnel anyway. The second would learn the relay's name
+/// and the home address, so it is asked only when the first has not answered by then.
+const DOH_HEAD_START: Duration = Duration::from_millis(400);
+
+/// Wait until it is this service's turn to be asked.
+async fn doh_turn(service: &str) {
+    if service != DOH_SERVICES[0] {
+        tokio::time::sleep(DOH_HEAD_START).await;
+    }
+}
 
 fn doh_get(service: &str, host: &str, kind: &str) -> Option<String> {
     let url = format!("{service}?name={host}&type={kind}");
@@ -270,7 +280,12 @@ async fn look_up_ech(host: &str) -> Option<Vec<u8>> {
     let mut services = tokio::task::JoinSet::new();
     for service in DOH_SERVICES {
         let host = host.to_owned();
-        services.spawn_blocking(move || parse_ech(&doh_get(service, &host, "HTTPS")?));
+        services.spawn(async move {
+            doh_turn(service).await;
+            tokio::task::spawn_blocking(move || parse_ech(&doh_get(service, &host, "HTTPS")?))
+                .await
+                .ok()?
+        });
     }
     while let Some(answer) = services.join_next().await {
         if let Ok(Some(config)) = answer {
@@ -280,8 +295,8 @@ async fn look_up_ech(host: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// Ask every DoH service at once for both address kinds and take the first useful
-/// answer, so an unreachable service costs no time.
+/// Ask the DoH services for both address kinds and take the first useful answer. An
+/// unreachable first service costs only its head start.
 async fn first_answer<F>(query: F) -> Vec<std::net::IpAddr>
 where
     F: Fn(&'static str, bool) -> Vec<std::net::IpAddr> + Clone + Send + 'static,
@@ -290,6 +305,7 @@ where
     for service in DOH_SERVICES {
         let (v4, v6) = (query.clone(), query.clone());
         services.spawn(async move {
+            doh_turn(service).await;
             let (v4, v6) = tokio::join!(
                 tokio::task::spawn_blocking(move || v4(service, false)),
                 tokio::task::spawn_blocking(move || v6(service, true)),
@@ -1539,7 +1555,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreachable_dns_service_costs_no_time() {
+    async fn the_second_dns_service_is_asked_only_when_the_first_is_late() {
         let started = std::time::Instant::now();
         let ips = first_answer(|service, ipv6| {
             if service == DOH_SERVICES[0] {
@@ -1550,8 +1566,14 @@ mod tests {
         })
         .await;
         assert_eq!(ips.len(), 2);
-        assert!(started.elapsed() < Duration::from_millis(700));
+        assert!(started.elapsed() < Duration::from_millis(900));
         assert!(first_answer(|_, _| Vec::new()).await.is_empty());
+        let ips = first_answer(|service, _| {
+            assert_eq!(service, DOH_SERVICES[0]);
+            vec!["127.0.0.1".parse().unwrap()]
+        })
+        .await;
+        assert_eq!(ips.len(), 2);
     }
     use perde_core::MAX_PAYLOAD;
     use perde_core::frame::parse_open_payload;

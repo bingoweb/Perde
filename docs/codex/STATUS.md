@@ -55,6 +55,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.16 — 0.1.19: sunucunun kapattığı bağlantılar takılmıyor, paket yolu hafifledi
 - [x] [C] 2.17 — 0.1.20: aktarım sürerken daha kısa bekleme, ortak TLS ayarı
 - [x] [C] 2.18 — 0.1.21: DNS sunucuda çözülür, tünelin adı gizlenir (ADR-0014)
+- [x] [C] 2.19 — 0.1.22: çözücünün hızı ve kısıtları, açılışta Google'a sorulmaması
 
 ## User queue
 
@@ -70,6 +71,10 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-01 — Claude, 2.19 (0.1.22, user: tune the resolver, more privacy without losing speed): Unbound answers names of the last three days within 50 ms, keeps its cache in `/run` over a restart, is warmed every three hours, runs sandboxed; list is now HaGeZi Normal; private addresses are removed from answers. Already installed on the VPS with `deploy/install-dns.sh`. Client: Google's DoH is asked only after a 400 ms head start for Cloudflare. Side by side on the VPS: expired names 95–102 → 38–43 ms median, 219–270 → 52 ms p90.
+  Checked what leaves the PC outside the tunnel: one idle minute held only the tunnel and small UDP packets (about two a minute) to a server that cFosSpeed (`spd.exe`) also contacts; no socket owns them, so its driver is the likely sender. Not changed.
+  Self-review — usability: nothing to set; Turkish: release note reread; correctness: cache, blocklist, DNSSEC and rebinding tried on the VPS; security: resolvers listen on loopback only, the cache is never written to disk.
+- 2027-01-01 — Claude, 2.18 released: 0.1.21 (ci, modern, release green; the PC updated itself). Live: queries come from the VPS, the fallback answers while Unbound is stopped, the installed client reports `name_hidden=true`.
 - 2027-01-01 — Claude, 2.18 (0.1.21, user: no DNS leak, no third party; resolver on the VPS approved): Unbound 1.26.3 on 127.0.0.1:5335 (`deploy/install-dns.sh`; the VPS was set up by hand with the same settings, the script itself has not run there), Quad9 over TLS on 5336 only while it is not running (`PERDE_DNS_FALLBACK`), HaGeZi Light as RPZ. ECH for the tunnel (`name_key`, renewed every 20 min, retried when refused, one hour pause when only plain names get through). Tried on the real line, port 8443: no relay name in the first packet; a stale key and a disabled ECH both recover. The 20 min renewal itself has no test. Measurements: `docs/DUZELTMELER.md`, decision: ADR-0014.
   Outside Perde, on the PC: WebRTC showed the home address; closed with a Chrome policy and, because the Edge policies had no effect, a firewall rule for msedge.exe.
   Self-review — usability: sites that the list breaks go into `/etc/unbound/perde-izin.rpz`; Turkish: release note and ADR reread; correctness: fallback, key parsing, pause and refusal tested; security: certificate checks unchanged with and without ECH, resolvers listen on loopback only.

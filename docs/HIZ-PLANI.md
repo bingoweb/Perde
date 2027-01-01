@@ -39,6 +39,7 @@ Perde çalışırken doğru ölçüm için tünel, yakalanmayan 8443 numaralı b
 | DNS önbelleği: yeniden bağlanınca korunur, "kayıt yok" yanıtlarını ve ek bilgi taşıyan sorguları da saklar, süresi dolmadan yeniler, aynı sorguları birleştirir | 0.1.11 |
 | Sunucuda alan adı önbelleği ve adres yarıştırma | Çıkarıldı: istemci sunucuya zaten IP adresi yollar, kazanç olmazdı |
 | Hızlı yeniden bağlanma (ADR-0011) | 0.1.12: ölen hat gerçek hatta 2,2–2,3 saniyede yenileniyor; gerçek sunucuya bağlanma 0,95 saniyeden 0,4 saniyeye indi |
+| Sunucudaki çözücünün ayarı | 0.1.22: süresi dolmuş 60 adda ortanca 95–102 ms → 38–43 ms, yavaş %10 219–270 ms → 52 ms; boş önbellekte ortanca 62–95 ms → 35–44 ms (ikişer tur, aynı sunucuda yan yana) |
 | Sunucuya giden yolun seçenekleri | Gizliliği ve altyapıyı etkiler; yalnız gerekirse ve kullanıcı onaylarsa |
 
 ## Bitmiş sayılması için
