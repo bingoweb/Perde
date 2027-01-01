@@ -15,7 +15,7 @@ const MAX_WINDOW: u64 = 16 * 1024 * 1024;
 /// Growth per round trip once the limit of the connection has been found.
 const STEP: u64 = 64 * 1024;
 /// Waiting time a transfer may add to the round trip on a steady line.
-const ALLOWED_DELAY: Duration = Duration::from_millis(60);
+const ALLOWED_DELAY: Duration = Duration::from_millis(40);
 /// Upper bound of what an unsteady line may add to that.
 const MAX_JITTER_ALLOWANCE: Duration = Duration::from_millis(400);
 /// How long a measured round trip counts as the best one.

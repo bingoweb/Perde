@@ -304,6 +304,19 @@ pub fn build_tls_config() -> Result<rustls::ClientConfig, TunnelError> {
     Ok(config)
 }
 
+/// One configuration for the whole program: it keeps the session tickets, so the
+/// relay's certificate does not have to be sent and checked for every connection.
+fn tls_config() -> Result<Arc<rustls::ClientConfig>, TunnelError> {
+    static SHARED: Mutex<Option<Arc<rustls::ClientConfig>>> = Mutex::new(None);
+    let mut shared = SHARED.lock().expect("tls config lock");
+    if let Some(config) = &*shared {
+        return Ok(Arc::clone(config));
+    }
+    let config = Arc::new(build_tls_config()?);
+    *shared = Some(Arc::clone(&config));
+    Ok(config)
+}
+
 /// Signs of life of one tunnel, in milliseconds since it was made (0 = never).
 struct Pulse {
     start: Instant,
@@ -546,8 +559,7 @@ impl Tunnel {
         };
         let _ = tcp.set_nodelay(true);
         if uses_tls {
-            let config = build_tls_config()?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let connector = tokio_rustls::TlsConnector::from(tls_config()?);
             let name = rustls::pki_types::ServerName::try_from(host.clone())
                 .map_err(|_| TunnelError::BadUrl("invalid server name"))?;
             // Fragment only the ClientHello: wrap the TCP stream before TLS.
@@ -1215,6 +1227,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn connections_share_one_tls_configuration() {
+        assert!(Arc::ptr_eq(&tls_config().unwrap(), &tls_config().unwrap()));
+    }
+
     #[tokio::test]
     async fn explicit_close_only_sends_one_frame() {
         let (cmd_tx, mut rx) = mpsc::channel(64);

@@ -21,6 +21,14 @@ Oyunlar, sesli görüşme ve `ping` komutu tünelden geçmez; Perde bunların yo
 
 Her satır, aynı bilgisayar ve hatta 31 Aralık 2026'da yapılan tek ölçümün ortancasıdır (20 istek). Ölçüm tünelden yapıldı; yakalama katmanı dahil değildir.
 
+### 0.1.20 için ölçüm (1 Ocak 2027)
+
+Perde çalışırken doğru ölçüm için tünel, yakalanmayan 8443 numaralı bağlantı noktasından kuruldu.
+
+- Cloudflare bu alan adını Frankfurt'ta karşılıyor: TCP 51 ms (`ping` 15 ms ile İstanbul'dan yanıt alır). Sunucuya Cloudflare üzerinden gidiş dönüş 55 ms, doğrudan 64 ms. Yol değiştirmek kazandırmaz.
+- Bağlantı kurma 330–350 ms: TCP 66, TLS 130, WebSocket 82, kimlik doğrulama 55. İlk bağlantıda ad sorgusu eklenir.
+- Hattın kendisi (tünelsiz) indirme sürerken 18 → 44 ms, yükleme sürerken 52 ms.
+
 ## Adımlar
 
 | İş | Durum |

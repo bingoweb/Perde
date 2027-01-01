@@ -345,3 +345,23 @@ Sürüm: 0.1.19 (1 Ocak 2027).
 - **Etkilenen dosyalar:** `capture.rs`, `bridge.rs`, `crypto.rs`, `frame.rs`, `tunnel.rs`
 - **Test sonucu:** 1500 baytlık pakette giden yol 319 → 177 ns, dönen yol 234 → 131 ns; 32 KB çerçevenin şifrelenip açılması 62 → 54 µs (Linux, yayın derlemesi). `checksum_matches_the_definition` ve `sealed_bytes_stay_the_same` geçti.
 - **Kalan riskler:** Bilinen yok. Kazanç işlemci yükündedir; 50 Mbit/s hatta indirme hızını değiştirmesi beklenmez.
+
+# Perde 0.1.20 düzeltme kaydı
+
+Sürüm: 0.1.20 (1 Ocak 2027). Ölçümler: `docs/HIZ-PLANI.md`.
+
+## 1. Büyük aktarım küçük istekleri gereğinden uzun bekletiyordu (orta)
+
+- **Sorun:** Aktarım sürerken DNS yanıtı 60 ms'den 180–190 ms'ye çıkıyordu; hattın kendisi bunun yaklaşık 30 ms'sini ekliyor.
+- **Kök neden:** Akış denetimi kuyrukta 60 ms beklemeye izin veriyordu.
+- **Yapılan değişiklik:** Sınır 40 ms oldu. 30 ms gerçek hatta daha iyiydi, ama gecikmesi 120 ms oynayan hattı sınayan testi geçemedi. Oynama payını 4 yerine 6 katına çıkarmak kazancın çoğunu geri aldı.
+- **Etkilenen dosyalar:** `crates/perde-core/src/flow.rs`
+- **Test sonucu:** Gerçek hatta 60 ms ile web 229, DNS 179 ms; 30 ms ile 194 ve 148 ms ölçüldü, hız aynı. 40 ms değeri gerçek hatta ayrıca ölçülmedi. 40 dalgalanma dizisiyle benzetimde hız: 80 ms oynamada en az %98, 120 ms oynamada ortanca %95, en kötü %71 (60 ms sınırında %93).
+- **Kalan riskler:** Gecikmesi 120 ms oynayan çok bozuk bir hatta aktarım yavaşlayabilir.
+
+## 2. Her bağlantıda sertifika yeniden gönderiliyordu (düşük)
+
+- **Yapılan değişiklik:** TLS ayarı program boyunca ortak kullanılır; sunucu önceki oturumu tanır.
+- **Etkilenen dosyalar:** `tunnel.rs`
+- **Test sonucu:** Yeniden bağlanmada TLS adımı ortanca 130 → 119 ms (40'ar deneme).
+- **Kalan riskler:** Bilinen yok.

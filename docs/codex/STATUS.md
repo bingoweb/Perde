@@ -53,6 +53,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.14 — 0.1.16: güncelleme gelir gelmez kurulur
 - [x] [C] 2.15 — 0.1.18: kurulum kilitli sürücü dosyasında durmuyor
 - [x] [C] 2.16 — 0.1.19: sunucunun kapattığı bağlantılar takılmıyor, paket yolu hafifledi
+- [x] [C] 2.17 — 0.1.20: aktarım sürerken daha kısa bekleme, ortak TLS ayarı
 
 ## User queue
 
@@ -68,6 +69,9 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-01 — Claude, 2.17 (0.1.20, user: speed): `ALLOWED_DELAY` 60 → 40 ms. Real line, upload, medians of three rounds: 60 ms gives web 229 / DNS 179 ms, 30 ms gives 194 / 148 ms at the same throughput, but 30 ms failed `an_unsteady_line_keeps_its_speed`; 40 ms passes and was not measured on the line itself. One TLS configuration for all connections, so sessions resume (TLS step 130 → 119 ms). Stage timings and why the route stays: `docs/HIZ-PLANI.md`. The download side changes with the relay and was not measured before the release.
+  Self-review — usability: nothing visible changes; Turkish: release note reread; correctness: both flow tests kept as they were; security: TLS settings unchanged, tickets stay in memory.
+- 2027-01-01 — Claude, 2.16 released: 0.1.19 (82e2202; ci, modern, release green). The PC updated itself (back on the tunnel within 11 s). `Connection: close`: 80/80 answered (0.1.18: 30/80), keep-alive 80/80, `--hiz` runs through.
 - 2027-01-01 — Claude, 2.16 (0.1.19, user: modern-tara, code and speed): `--hiz` hung on the PC with 0.1.18 running. Cause: the bridge removed a connection from `PortMap` right after its last write, while WinDivert still had the last data and FIN queued on the return path; without the entry they kept the bridge's address. 50 of 80 `Connection: close` requests got nothing within 5 s (keep-alive 75/80, the misses all detectportal.firefox.com). Entries now linger 60 s (`Stage`).
   Also: packets handled in the receive buffer, `Target` holds an `IpAddr`, one allocation-free checksum, payloads sealed and opened without extra copies (wire bytes pinned by digest against the old code). 1500-byte packet out 319 → 177 ns, back 234 → 131 ns; 32 KB seal+open 62 → 54 µs. modern-tara `--all-lines` had 3 findings, all fixed.
   Self-review — usability: answers arrive that were lost; Turkish: release note reread; correctness: port reuse, linger and expiry tested; security: wire form and checks unchanged, a payload shorter than its tag is refused.
