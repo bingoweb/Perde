@@ -365,3 +365,27 @@ Sürüm: 0.1.20 (1 Ocak 2027). Ölçümler: `docs/HIZ-PLANI.md`.
 - **Etkilenen dosyalar:** `tunnel.rs`
 - **Test sonucu:** Yeniden bağlanmada TLS adımı ortanca 130 → 119 ms (40'ar deneme).
 - **Kalan riskler:** Bilinen yok.
+
+# Perde 0.1.21 düzeltme kaydı
+
+Sürüm: 0.1.21 (1 Ocak 2027). Yöntem kararı: ADR-0014.
+
+## 1. DNS sorgularını Cloudflare görüyordu (orta)
+
+- **Sorun:** Sunucu sorguları şifresiz olarak 1.1.1.1'e soruyordu.
+- **Yapılan değişiklik:** Sunucuda Unbound, yalnız o çalışmıyorken Quad9 (TLS). İzleme adları engellenir.
+- **Etkilenen dosyalar:** `relay.rs`, `server.rs`, `deploy/`
+- **Test sonucu:** 60 adın hepsi hatasız çözüldü; ilk sorgu ortanca 35–40 ms, tekrar en çok 0,1 ms (1.1.1.1: 4–5 ms). Bozuk DNSSEC imzası reddedildi. CNAME ardına saklanan izleyiciler engellendi. `the_fallback_is_asked_only_while_the_resolver_is_not_running` geçti.
+- **Kalan riskler:** Liste bir siteyi bozabilir. Alan adı sunucularına giden sorgular çoğunlukla şifresizdir.
+
+## 2. Tünelin adı ağda okunabiliyordu (orta)
+
+- **Sorun:** Ad yalnız küçük parçalara bölünüyordu; parçaları birleştiren bir aygıt okuyabilirdi.
+- **Yapılan değişiklik:** Ad ECH ile şifrelenir.
+- **Etkilenen dosyalar:** `tunnel.rs`
+- **Test sonucu:** Gerçek hatta ilk pakette ad yok, yalnız `cloudflare-ech.com` var. Geçersiz anahtarda yenisi alındı, ECH kapatılınca eski yöntemle bağlanıldı. Bağlantı süresi 332–412 ms, program açıldıktan sonraki ilk bağlantı 626 ms.
+- **Kalan riskler:** ECH kullanılamazsa ad eskisi gibi parçalı gider.
+
+## Perde dışında yapılan
+
+Tarayıcılar WebRTC ile ev adresini gösteriyordu; bu trafik (UDP) Perde'nin kapsamı dışında. Bilgisayarda Chrome'a `WebRtcIPHandling=disable_non_proxied_udp` ilkesi, Edge'e DNS dışındaki UDP'yi kapatan "Edge WebRTC ev adresi sizintisi" güvenlik duvarı kuralı eklendi. İki tarayıcıda da ev adresi artık görünmüyor. Tarayıcıdaki görüntülü görüşmeler bu yüzden TCP'ye düşer ya da kurulamaz. Diğer programların UDP trafiği doğrudan çıkmaya devam eder.

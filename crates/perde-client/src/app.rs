@@ -95,7 +95,7 @@ pub fn connect_error_text(err: &TunnelError) -> &'static str {
     match err {
         TunnelError::BadUrl(_) => crate::text::ERROR_SERVER_URL,
         TunnelError::AuthFailed => crate::text::ERROR_AUTH,
-        TunnelError::Tls(_) => crate::text::ERROR_TLS,
+        TunnelError::NameKey | TunnelError::Tls(_) => crate::text::ERROR_TLS,
         TunnelError::Protocol(_) | TunnelError::OpenRefused(_) => crate::text::ERROR_PROTOCOL,
         TunnelError::Unresolved
         | TunnelError::Timeout(_)

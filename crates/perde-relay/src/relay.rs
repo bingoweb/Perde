@@ -1,5 +1,6 @@
 //! Target checks and DNS forwarding for the relay.
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -58,25 +59,51 @@ pub async fn resolve_target(host: &str, port: u16) -> Result<Vec<IpAddr>, String
     }
 }
 
+/// True when nothing listens at an address. A resolver that is merely slow is not down.
+pub(crate) fn is_down(err: &std::io::Error) -> bool {
+    err.kind() == ErrorKind::ConnectionRefused
+}
+
 /// Send one DNS query to the upstream resolver and return the raw answer packet.
-pub async fn resolve_dns(query: &[u8], upstream: SocketAddr, timeout: Duration) -> Option<Vec<u8>> {
+/// The fallback is asked only while the resolver is not running: it belongs to
+/// someone else, who would see the names.
+pub async fn resolve_dns(
+    query: &[u8],
+    upstream: SocketAddr,
+    fallback: Option<SocketAddr>,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    match (ask(query, upstream, timeout).await, fallback) {
+        // Windows reports an unused UDP port as a reset.
+        (Err(err), Some(other)) if is_down(&err) || err.kind() == ErrorKind::ConnectionReset => {
+            ask(query, other, timeout).await.ok()?
+        }
+        (answer, _) => answer.ok()?,
+    }
+}
+
+async fn ask(
+    query: &[u8],
+    upstream: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<Option<Vec<u8>>> {
     let bind = if upstream.is_ipv6() {
         "[::]:0"
     } else {
         "0.0.0.0:0"
     };
-    let socket = UdpSocket::bind(bind).await.ok()?;
+    let socket = UdpSocket::bind(bind).await?;
     // Connect the socket so only datagrams from the upstream resolver are accepted.
-    socket.connect(upstream).await.ok()?;
+    socket.connect(upstream).await?;
     let mut buf = [0u8; 4096];
     // Ask a second time before giving up: a single lost packet is not a failure.
     for wait in [timeout / 5, timeout / 5 * 4] {
-        socket.send(query).await.ok()?;
-        if let Ok(Ok(read)) = tokio::time::timeout(wait, socket.recv(&mut buf)).await {
-            return Some(buf[..read].to_vec());
+        socket.send(query).await?;
+        if let Ok(read) = tokio::time::timeout(wait, socket.recv(&mut buf)).await {
+            return Ok(Some(buf[..read?].to_vec()));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -94,8 +121,28 @@ mod tests {
             let (read, peer) = stub.recv_from(&mut buf).await.unwrap();
             stub.send_to(&buf[..read], peer).await.unwrap();
         });
-        let answer = resolve_dns(b"query", upstream, Duration::from_secs(1)).await;
+        let answer = resolve_dns(b"query", upstream, None, Duration::from_secs(1)).await;
         assert_eq!(answer.as_deref(), Some(&b"query"[..]));
+    }
+
+    #[tokio::test]
+    async fn the_fallback_is_asked_only_while_the_resolver_is_not_running() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback = Some(echo.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((read, peer)) = echo.recv_from(&mut buf).await {
+                echo.send_to(&buf[..read], peer).await.unwrap();
+            }
+        });
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = silent.local_addr().unwrap();
+        let limit = Duration::from_millis(300);
+        assert_eq!(resolve_dns(b"name", upstream, fallback, limit).await, None);
+        drop(silent);
+        let answer = resolve_dns(b"name", upstream, fallback, limit).await;
+        assert_eq!(answer.as_deref(), Some(&b"name"[..]));
+        assert_eq!(resolve_dns(b"name", upstream, None, limit).await, None);
     }
 
     #[test]

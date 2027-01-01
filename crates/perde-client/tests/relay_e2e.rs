@@ -20,6 +20,7 @@ async fn start_relay(token: &str, dns: SocketAddr, extra_port: u16) -> SocketAdd
         token: token.to_owned(),
         allowed_ports: vec![53, 80, 443, extra_port],
         dns_upstream: dns,
+        dns_fallback: None,
         allow_private_targets: true,
         dns_timeout: Duration::from_millis(500),
     };

@@ -86,6 +86,7 @@ async fn setup() -> Setup {
         token: "tok".to_owned(),
         allowed_ports: vec![port],
         dns_upstream: "127.0.0.1:1".parse().unwrap(),
+        dns_fallback: None,
         allow_private_targets: true,
         dns_timeout: Duration::from_millis(500),
     };

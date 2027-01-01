@@ -22,6 +22,7 @@ async fn start_relay(
         token: token.to_owned(),
         allowed_ports,
         dns_upstream: dns,
+        dns_fallback: None,
         allow_private_targets: allow_private,
         dns_timeout: Duration::from_millis(300),
     };

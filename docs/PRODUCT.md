@@ -44,7 +44,8 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 - VPS'te trafik içeriği saklanmaz, log tutulmaz (yalnız servis başlangıç/hata logu sistem günlüğünde).
 - Hiçbir kişisel veri, çerez, geçmiş ya da öğrenci verisi toplanmaz; hiçbir veri üçüncü tarafa gönderilmez.
 - Gizli anahtarlar ve token'lar depoya girmez; örnek yapılandırma `*.example` adıyla yalnız yer tutucu içerir.
-- Üçüncü taraf hizmet: yalnızca Cloudflare (dış TLS ucu) ve mevcut Hostinger VPS. Dış TLS Cloudflare'de sonlanır; istemci ile relay arasındaki içerik ayrıca uçtan uca (ChaCha20-Poly1305, token ve el sıkışma nonce'undan türetilen anahtar) şifrelenir. Cloudflare ve ağ yolu yalnızca şifreli metni, çerçeve boyunu ve zamanı görür; ISS yalnızca `perde.taylansoylu.tech` adresine TLS 1.3 bağlantısını ve paket boyu/zamanını görür (ADR-0007).
+- Üçüncü taraf hizmet: yalnızca Cloudflare (dış TLS ucu) ve mevcut Hostinger VPS. Dış TLS Cloudflare'de sonlanır; istemci ile relay arasındaki içerik ayrıca uçtan uca (ChaCha20-Poly1305, token ve el sıkışma nonce'undan türetilen anahtar) şifrelenir. Cloudflare ve ağ yolu yalnızca şifreli metni, çerçeve boyunu ve zamanı görür (ADR-0007). ISS bir Cloudflare adresine TLS 1.3 bağlantısını, `cloudflare-ech.com` adını ve paket boyu/zamanını görür; ECH kullanılamazsa `perde.taylansoylu.tech` adı da görülebilir (ADR-0014).
+- DNS sorgularını sunucudaki Unbound çözer, kaydetmez ve bilinen izleme adlarını engeller. Yalnız Unbound çalışmıyorken sorgular Quad9'a TLS ile gider (ADR-0014).
 - Kapsam: yalnız TCP 80/443 ve DNS (UDP/TCP 53). Perde çalışırken HTTP/3 (QUIC, UDP 443) engellenir ve tarayıcılar TCP 443 üzerinden tünele devam eder. Relay adı ilk bağlantıda sistem DNS'i yerine DoH (1.1.1.1) ile çözülür (ADR-0007).
 
 ## 7. Kısıtlar

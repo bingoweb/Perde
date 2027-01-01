@@ -38,6 +38,15 @@ else
   chmod 0600 /etc/perde/perde.env
 fi
 
+# Use the resolver of install-dns.sh once it is there and both parts run. An address set
+# by hand stays as it is.
+if [ -f /etc/unbound/unbound.conf.d/perde.conf ] \
+  && systemctl is-active -q unbound.service && systemctl is-active -q perde-dns-yedek.service \
+  && grep -q '^PERDE_DNS_UPSTREAM=1\.1\.1\.1:53$' /etc/perde/perde.env; then
+  sed -i 's/^PERDE_DNS_UPSTREAM=.*/PERDE_DNS_UPSTREAM=127.0.0.1:5335/' /etc/perde/perde.env
+  grep -q '^PERDE_DNS_FALLBACK=' /etc/perde/perde.env || echo "PERDE_DNS_FALLBACK=127.0.0.1:5336" >> /etc/perde/perde.env
+fi
+
 install -o root -g root -m 0644 "$SCRIPT_DIR/perde-relay.service" /etc/systemd/system/perde-relay.service
 systemctl daemon-reload
 systemctl enable --now perde-relay.service

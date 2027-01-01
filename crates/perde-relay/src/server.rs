@@ -43,6 +43,8 @@ pub struct RelayConfig {
     pub token: String,
     pub allowed_ports: Vec<u16>,
     pub dns_upstream: SocketAddr,
+    /// Asked only while nothing listens at `dns_upstream`.
+    pub dns_fallback: Option<SocketAddr>,
     pub allow_private_targets: bool,
     pub dns_timeout: Duration,
 }
@@ -79,12 +81,20 @@ impl RelayConfig {
         let dns_upstream = upstream_raw
             .parse::<SocketAddr>()
             .map_err(|_| format!("invalid PERDE_DNS_UPSTREAM: {upstream_raw}"))?;
+        let dns_fallback = match std::env::var("PERDE_DNS_FALLBACK") {
+            Ok(text) if !text.is_empty() => Some(
+                text.parse::<SocketAddr>()
+                    .map_err(|_| format!("invalid PERDE_DNS_FALLBACK: {text}"))?,
+            ),
+            _ => None,
+        };
         let allow_private_targets = std::env::var(ALLOW_PRIVATE_ENV)
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         Ok(Self {
             token,
             allowed_ports,
             dns_upstream,
+            dns_fallback,
             allow_private_targets,
             dns_timeout: Duration::from_secs(5),
         })
@@ -323,12 +333,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             }
                             continue;
                         };
-                        let upstream = state.config.dns_upstream;
-                        let timeout = state.config.dns_timeout;
+                        let config = Arc::clone(&state.config);
                         let tx = out.urgent.clone();
                         workers.spawn(async move {
                             let _slot = slot;
-                            let reply = relay::resolve_dns(&frame.payload, upstream, timeout)
+                            let reply = relay::resolve_dns(&frame.payload, config.dns_upstream, config.dns_fallback, config.dns_timeout)
                                 .await.unwrap_or_default();
                             let _ = tx.send(Frame::new(FrameKind::DnsResponse, id, reply)).await;
                         });
@@ -388,9 +397,13 @@ async fn connect_target(payload: &[u8], config: &RelayConfig) -> Result<TcpStrea
             .ok_or("address not allowed")?;
         SocketAddr::new(ip, port)
     };
-    TcpStream::connect(target)
-        .await
-        .map_err(|_| "connect failed")
+    let stream = match (TcpStream::connect(target).await, config.dns_fallback) {
+        (Err(err), Some(other)) if port == 53 && relay::is_down(&err) => {
+            TcpStream::connect(other).await
+        }
+        (result, _) => result,
+    };
+    stream.map_err(|_| "connect failed")
 }
 
 async fn run_stream(open: Frame, state: AppState, mut input: mpsc::Receiver<Vec<u8>>, out: Out) {

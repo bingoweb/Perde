@@ -66,6 +66,8 @@ pub enum TunnelError {
     Timeout(&'static str),
     Io(std::io::Error),
     Tls(String),
+    /// The key that encrypts the relay's name is no longer valid.
+    NameKey,
     WebSocket(String),
     AuthFailed,
     Protocol(String),
@@ -81,6 +83,7 @@ impl fmt::Display for TunnelError {
             Self::Timeout(stage) => write!(f, "tunnel {stage} timed out"),
             Self::Io(err) => write!(f, "tunnel io error: {err}"),
             Self::Tls(reason) => write!(f, "tunnel TLS error: {reason}"),
+            Self::NameKey => write!(f, "the key for the relay name is out of date"),
             Self::WebSocket(reason) => write!(f, "tunnel WebSocket error: {reason}"),
             Self::AuthFailed => write!(f, "relay rejected the tunnel token"),
             Self::Protocol(reason) => write!(f, "tunnel protocol error: {reason}"),
@@ -104,6 +107,8 @@ pub struct TlsInfo {
     pub version: String,
     pub cipher: String,
     pub alpn: String,
+    /// True when the relay's name was encrypted on the way (ECH).
+    pub name_hidden: bool,
 }
 
 /// Frame counters of one tunnel.
@@ -221,24 +226,58 @@ pub fn parse_doh_answers(body: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
 /// system resolver is blocked as well, so a second service stands in for the first.
 const DOH_SERVICES: [&str; 2] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/resolve"];
 
-fn doh_query(service: &str, host: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
-    let kind = if ipv6 { "AAAA" } else { "A" };
+fn doh_get(service: &str, host: &str, kind: &str) -> Option<String> {
     let url = format!("{service}?name={host}&type={kind}");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(5)))
         .build()
         .into();
-    let Ok(mut response) = agent
+    let mut response = agent
         .get(&url)
         .header("accept", "application/dns-json")
         .call()
-    else {
-        return Vec::new();
-    };
-    let Ok(bytes) = response.body_mut().read_to_vec() else {
-        return Vec::new();
-    };
-    parse_doh_answers(&String::from_utf8_lossy(&bytes), ipv6)
+        .ok()?;
+    let bytes = response.body_mut().read_to_vec().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn doh_query(service: &str, host: &str, ipv6: bool) -> Vec<std::net::IpAddr> {
+    let kind = if ipv6 { "AAAA" } else { "A" };
+    doh_get(service, host, kind).map_or_default(|body| parse_doh_answers(&body, ipv6))
+}
+
+/// The ECH configuration in the JSON answer to an HTTPS record lookup (RFC 9848).
+fn parse_ech(body: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    value
+        .get("Answer")?
+        .as_array()?
+        .iter()
+        .filter(|entry| entry.get("type").and_then(serde_json::Value::as_u64) == Some(65))
+        .filter_map(|entry| entry.get("data")?.as_str())
+        .flat_map(str::split_ascii_whitespace)
+        .filter_map(|part| part.strip_prefix("ech="))
+        .find_map(|text| {
+            base64::engine::general_purpose::STANDARD
+                .decode(text.trim_matches('"'))
+                .ok()
+        })
+}
+
+/// Look up the key that encrypts the relay's name, at the first service that has it.
+async fn look_up_ech(host: &str) -> Option<Vec<u8>> {
+    let mut services = tokio::task::JoinSet::new();
+    for service in DOH_SERVICES {
+        let host = host.to_owned();
+        services.spawn_blocking(move || parse_ech(&doh_get(service, &host, "HTTPS")?));
+    }
+    while let Some(answer) = services.join_next().await {
+        if let Ok(Some(config)) = answer {
+            return Some(config);
+        }
+    }
+    None
 }
 
 /// Ask every DoH service at once for both address kinds and take the first useful
@@ -291,12 +330,21 @@ pub async fn resolve_relay_host(host: &str) -> Vec<std::net::IpAddr> {
 
 /// Build the TLS client configuration: TLS 1.3 only, WebPKI roots, ALPN http/1.1,
 /// aws-lc-rs provider (post-quantum key exchange). No custom roots, no pinning.
-pub fn build_tls_config() -> Result<rustls::ClientConfig, TunnelError> {
+/// With `ech` the relay's name is encrypted; the network sees only the public name
+/// of the service in front of the relay.
+pub fn build_tls_config(ech: Option<&[u8]>) -> Result<rustls::ClientConfig, TunnelError> {
+    use rustls::client::{EchConfig, EchMode};
+    use rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES;
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
+    let builder = rustls::ClientConfig::builder_with_provider(provider);
+    let builder = match ech {
+        Some(list) => EchConfig::new(list.into(), ALL_SUPPORTED_SUITES)
+            .and_then(|config| builder.with_ech(EchMode::Enable(config))),
+        None => builder.with_protocol_versions(&[&rustls::version::TLS13]),
+    };
+    let mut config = builder
         .map_err(|err| TunnelError::Tls(err.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -304,17 +352,99 @@ pub fn build_tls_config() -> Result<rustls::ClientConfig, TunnelError> {
     Ok(config)
 }
 
-/// One configuration for the whole program: it keeps the session tickets, so the
-/// relay's certificate does not have to be sent and checked for every connection.
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, TunnelError> {
-    static SHARED: Mutex<Option<Arc<rustls::ClientConfig>>> = Mutex::new(None);
+/// One configuration for as long as the ECH key stays the same: it keeps the session
+/// tickets, so the relay's certificate is not sent and checked for every connection.
+fn tls_config(ech: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>, TunnelError> {
+    type Shared = Option<(Option<Vec<u8>>, Arc<rustls::ClientConfig>)>;
+    static SHARED: Mutex<Shared> = Mutex::new(None);
     let mut shared = SHARED.lock().expect("tls config lock");
-    if let Some(config) = &*shared {
+    if let Some((key, config)) = &*shared
+        && key.as_deref() == ech
+    {
         return Ok(Arc::clone(config));
     }
-    let config = Arc::new(build_tls_config()?);
-    *shared = Some(Arc::clone(&config));
+    let config = Arc::new(build_tls_config(ech)?);
+    *shared = Some((ech.map(<[u8]>::to_vec), Arc::clone(&config)));
     Ok(config)
+}
+
+/// Renew the key while a tunnel is up, so that a lost connection is not met with an
+/// old one, which costs an extra attempt.
+async fn keep_name_key(host: String, closed: Arc<AtomicBool>) {
+    loop {
+        tokio::time::sleep(NAME_KEY_RENEWAL).await;
+        if closed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(key) = look_up_ech(&host).await {
+            NAME_KEY.lock().expect("name key lock").key = Some((host.clone(), key));
+        }
+    }
+}
+
+fn tls_error(err: &std::io::Error) -> TunnelError {
+    use rustls::{Error, PeerIncompatible};
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Error>())
+    {
+        Some(Error::PeerIncompatible(PeerIncompatible::ServerRejectedEncryptedClientHello(_))) => {
+            TunnelError::NameKey
+        }
+        _ => TunnelError::Tls(err.to_string()),
+    }
+}
+
+/// How long the name is sent in the open after a network has let connections through
+/// only that way.
+const ECH_PAUSE: Duration = Duration::from_hours(1);
+/// How often the key is fetched again while a tunnel is up.
+const NAME_KEY_RENEWAL: Duration = Duration::from_mins(20);
+
+/// What is known about encrypting the relay's name.
+#[derive(Debug, Default)]
+struct NameKey {
+    /// Host and key. The key changes about every hour; an old one is refused.
+    key: Option<(String, Vec<u8>)>,
+    paused_until: Option<Instant>,
+}
+
+static NAME_KEY: Mutex<NameKey> = Mutex::new(NameKey {
+    key: None,
+    paused_until: None,
+});
+
+impl NameKey {
+    fn is_paused(&self, now: Instant) -> bool {
+        self.paused_until.is_some_and(|until| now < until)
+    }
+
+    fn get(&self, host: &str, now: Instant) -> Option<Vec<u8>> {
+        match &self.key {
+            Some((name, key)) if name == host && !self.is_paused(now) => Some(key.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The key for `host`, looked up when none is known. Only waited for briefly: without
+/// it the connection works as before, with the name in small pieces.
+async fn name_key(host: &str) -> Option<Vec<u8>> {
+    {
+        let known = NAME_KEY.lock().expect("name key lock");
+        let now = Instant::now();
+        if known.is_paused(now) {
+            return None;
+        }
+        if let Some(key) = known.get(host, now) {
+            return Some(key);
+        }
+    }
+    let key = tokio::time::timeout(Duration::from_secs(3), look_up_ech(host))
+        .await
+        .ok()??;
+    NAME_KEY.lock().expect("name key lock").key = Some((host.to_owned(), key.clone()));
+    Some(key)
 }
 
 /// Signs of life of one tunnel, in milliseconds since it was made (0 = never).
@@ -528,11 +658,41 @@ struct Link {
 impl Tunnel {
     /// Connect to the relay at `url` and authenticate with `token`.
     pub async fn connect(url: &str, token: &str) -> Result<Self, TunnelError> {
-        let (_, host, port, _) = parse_url(url)?;
+        let (uses_tls, host, port, _) = parse_url(url)?;
+        let wants_key = uses_tls && host.parse::<std::net::IpAddr>().is_err();
         // The relay is looked up over DoH, so its name never goes to the local ISP
         // resolver.
-        let tcp = dial(known_addresses(&host), resolve_relay_host(&host), port).await?;
-        let tunnel = Self::establish(tcp, url, token).await?;
+        let reach = || dial(known_addresses(&host), resolve_relay_host(&host), port);
+        let key = async {
+            if wants_key {
+                name_key(&host).await
+            } else {
+                None
+            }
+        };
+        let (tcp, key) = tokio::join!(reach(), key);
+        let mut result = Self::establish(tcp?, url, token, key.as_deref()).await;
+        if key.is_some() && matches!(result, Err(TunnelError::NameKey)) {
+            // The key was out of date: fetch the new one and try once more.
+            NAME_KEY.lock().expect("name key lock").key = None;
+            let key = name_key(&host).await;
+            result = Self::establish(reach().await?, url, token, key.as_deref()).await;
+        }
+        if key.is_some()
+            && matches!(
+                result,
+                Err(TunnelError::NameKey | TunnelError::Tls(_) | TunnelError::Timeout("tls"))
+            )
+        {
+            // The network may refuse encrypted names. That is only certain when the
+            // connection works without one.
+            result = Self::establish(reach().await?, url, token, None).await;
+            if result.is_ok() {
+                NAME_KEY.lock().expect("name key lock").paused_until =
+                    Some(Instant::now() + ECH_PAUSE);
+            }
+        }
+        let tunnel = result?;
         remember_address(&host, tunnel.server().ip());
         Ok(tunnel)
     }
@@ -545,11 +705,21 @@ impl Tunnel {
         url: &str,
         token: &str,
     ) -> Result<Self, TunnelError> {
+        let (_, host, _, _) = parse_url(url)?;
+        let key = NAME_KEY
+            .lock()
+            .expect("name key lock")
+            .get(&host, Instant::now());
         let tcp = socket.connect(server).await?;
-        Self::establish(tcp, url, token).await
+        Self::establish(tcp, url, token, key.as_deref()).await
     }
 
-    async fn establish(tcp: TcpStream, url: &str, token: &str) -> Result<Self, TunnelError> {
+    async fn establish(
+        tcp: TcpStream,
+        url: &str,
+        token: &str,
+        ech: Option<&[u8]>,
+    ) -> Result<Self, TunnelError> {
         let (uses_tls, host, port, path) = parse_url(url)?;
         let link = Link {
             local_port: tcp.local_addr()?.port(),
@@ -559,7 +729,7 @@ impl Tunnel {
         };
         let _ = tcp.set_nodelay(true);
         if uses_tls {
-            let connector = tokio_rustls::TlsConnector::from(tls_config()?);
+            let connector = tokio_rustls::TlsConnector::from(tls_config(ech)?);
             let name = rustls::pki_types::ServerName::try_from(host.clone())
                 .map_err(|_| TunnelError::BadUrl("invalid server name"))?;
             // Fragment only the ClientHello: wrap the TCP stream before TLS.
@@ -568,7 +738,7 @@ impl Tunnel {
                 tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, fragmented))
                     .await
                     .map_err(|_| TunnelError::Timeout("tls"))?
-                    .map_err(|err| TunnelError::Tls(err.to_string()))?;
+                    .map_err(|err| tls_error(&err))?;
             let (_, connection) = tls_stream.get_ref();
             let tls = TlsInfo {
                 version: connection
@@ -582,6 +752,7 @@ impl Tunnel {
                     .map_or_else(String::new, |proto| {
                         String::from_utf8_lossy(proto).into_owned()
                     }),
+                name_hidden: connection.ech_status() == rustls::client::EchStatus::Accepted,
             };
             let authority = if port == 443 {
                 host.clone()
@@ -594,7 +765,12 @@ impl Tunnel {
                     .await
                     .map_err(|_| TunnelError::Timeout("handshake"))?
                     .map_err(|err| TunnelError::WebSocket(err.to_string()))?;
-            finish(ws, token, url, tls, link).await
+            let hidden = tls.name_hidden;
+            let tunnel = finish(ws, token, url, tls, link).await?;
+            if hidden {
+                tokio::spawn(keep_name_key(host, Arc::clone(&tunnel.closed)));
+            }
+            Ok(tunnel)
         } else {
             let request = format!("ws://{host}:{port}{path}");
             let (ws, _) = tokio::time::timeout(HANDSHAKE_TIMEOUT, client_async(request, tcp))
@@ -651,11 +827,12 @@ impl Tunnel {
     pub fn diagnostics(&self) -> String {
         let stats = self.stats();
         format!(
-            "endpoint={} tls={} cipher={} alpn={} frames_sent={} frames_received={} payload_bytes={} padding_bytes={} padding_ratio={:.3}",
+            "endpoint={} tls={} cipher={} alpn={} name_hidden={} frames_sent={} frames_received={} payload_bytes={} padding_bytes={} padding_ratio={:.3}",
             self.endpoint,
             self.tls.version,
             self.tls.cipher,
             self.tls.alpn,
+            self.tls.name_hidden,
             stats.frames_sent,
             stats.frames_received,
             stats.payload_bytes,
@@ -1229,7 +1406,53 @@ where
 mod tests {
     #[test]
     fn connections_share_one_tls_configuration() {
-        assert!(Arc::ptr_eq(&tls_config().unwrap(), &tls_config().unwrap()));
+        let key = BASE64_ECH.trim_matches('"');
+        let key = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, key).unwrap();
+        let first = tls_config(Some(&key)).unwrap();
+        assert!(Arc::ptr_eq(&first, &tls_config(Some(&key)).unwrap()));
+        assert!(!Arc::ptr_eq(&first, &tls_config(None).unwrap()));
+        assert!(tls_config(Some(b"broken")).is_err());
+    }
+
+    /// A real key as Cloudflare published it on 1 January 2027.
+    const BASE64_ECH: &str = "AEX+DQBBnQAgACByPeEHEUTGOtrS+e1EkOHyvFBobyHCA1BZp/XBRvP6SAAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=";
+
+    #[test]
+    fn the_name_key_is_found_in_the_https_record() {
+        let answer = |kind: u32, data: &str| {
+            serde_json::json!({"Answer": [{"type": 5, "data": "x."}, {"type": kind, "data": data}]})
+                .to_string()
+        };
+        let data = format!("1 . alpn=h3,h2 ipv4hint=192.0.2.1 ech={BASE64_ECH} ipv6hint=::1");
+        let key = parse_ech(&answer(65, &data)).expect("key");
+        assert!(key.windows(18).any(|part| part == b"cloudflare-ech.com"));
+        let quoted = data.replace("ech=", "ech=\"").replace("= ipv6", "=\" ipv6");
+        assert_eq!(parse_ech(&answer(65, &quoted)), Some(key));
+        assert_eq!(parse_ech(&answer(1, &data)), None);
+        assert_eq!(parse_ech(&answer(65, "1 . alpn=h2")), None);
+        assert_eq!(parse_ech("no json"), None);
+    }
+
+    #[test]
+    fn a_name_key_belongs_to_one_host_and_can_be_paused() {
+        let now = Instant::now();
+        let mut known = NameKey::default();
+        assert_eq!(known.get("relay.example", now), None);
+        known.key = Some(("relay.example".to_owned(), vec![1]));
+        assert_eq!(known.get("relay.example", now), Some(vec![1]));
+        assert_eq!(known.get("other.example", now), None);
+        known.paused_until = Some(now + ECH_PAUSE);
+        assert_eq!(known.get("relay.example", now), None);
+        assert_eq!(known.get("relay.example", now + ECH_PAUSE), Some(vec![1]));
+    }
+
+    #[test]
+    fn a_refused_name_key_is_told_apart_from_other_tls_errors() {
+        use rustls::{Error, PeerIncompatible::ServerRejectedEncryptedClientHello};
+        let refused = Error::PeerIncompatible(ServerRejectedEncryptedClientHello(None));
+        let error = |inner| tls_error(&std::io::Error::other(inner));
+        assert!(matches!(error(refused), TunnelError::NameKey));
+        assert!(matches!(error(Error::DecryptError), TunnelError::Tls(_)));
     }
 
     #[tokio::test]
@@ -1844,7 +2067,7 @@ mod tests {
 
     #[test]
     fn tls_config_is_tls13_only_with_alpn() {
-        let config = build_tls_config().expect("config");
+        let config = build_tls_config(None).expect("config");
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 }

@@ -1,0 +1,19 @@
+[Unit]
+Description=Perde fallback DNS (Quad9 over TLS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/sbin/unbound -d -p -c /etc/unbound/perde-yedek.conf
+Restart=always
+RestartSec=3
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
