@@ -457,8 +457,11 @@ pub(crate) fn idle_tunnel(queue: usize) -> (Tunnel, mpsc::Receiver<Command>) {
         next_id: AtomicU32::new(1),
         closed: Arc::new(AtomicBool::new(false)),
         early_data: false,
-        endpoint: String::new(),
-        tls: TlsInfo::default(),
+        endpoint: "wss://perde.example/tunnel".to_owned(),
+        tls: TlsInfo {
+            version: "TLSv1_3".to_owned(),
+            ..TlsInfo::default()
+        },
         link: Link {
             local_port: 0,
             server: "127.0.0.1:1".parse().unwrap(),

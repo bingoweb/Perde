@@ -285,3 +285,16 @@ Canlı deneme (31 Aralık 2026, yönetici yetkisiyle, taşınabilir kopya): bağ
 0.1.14 yayımlanmadan önce aynı deneme yeni el sıkışmayla, canlıdaki 0.1.13 sunucusuna karşı yinelendi (1 Ocak 2027): bağlantı 1,1 saniyede kuruldu, sızıntı yok, çıkış temiz.
 
 GitHub deposunda gizli anahtar taraması ve gönderim koruması açıldı (31 Aralık 2026).
+
+# Perde 0.1.15 düzeltme kaydı
+
+Sürüm: 0.1.15 (1 Ocak 2027).
+
+## 1. Pencere eski bir çerçeve sayısı gösteriyordu (düşük)
+
+- **Sorun:** Bağlıyken pencerenin ikinci satırındaki çerçeve sayısı pencere açık kaldıkça değişmiyordu; kurulumdan sonra "0 çerçeve" yazıyordu.
+- **Kök neden:** Pencere yalnız bağlantı durumu değişince yeniden çiziliyor, sayı ise sürekli artıyor.
+- **Yapılan değişiklik:** Sayı kaldırıldı. Satırda sunucu adı ve TLS sürümü kalır; sürüm "TLS 1.3" diye yazılır.
+- **Etkilenen dosyalar:** `app.rs`
+- **Test sonucu:** `the_connected_line_names_the_server_and_the_tls_version_only` eski kodla kaldı, yenisiyle geçti.
+- **Kalan riskler:** Bilinen yok.

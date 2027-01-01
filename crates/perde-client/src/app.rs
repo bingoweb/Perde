@@ -222,13 +222,12 @@ impl App {
                 let Some(tunnel) = &self.tunnel else {
                     return String::new();
                 };
-                let tls = &tunnel.tls_info().version;
-                let frames = tunnel.stats().frames_sent;
+                // The library calls the version "TLSv1_3".
+                let tls = tunnel.tls_info().version.replace("TLSv", "TLS ");
                 format!(
-                    "{} · {} · {} çerçeve",
+                    "{} · {}",
                     url_host(tunnel.endpoint()),
-                    tls,
-                    frames
+                    tls.replace('_', ".")
                 )
             }
             ConnectionState::Error => self.last_error.clone().unwrap_or_default(),
@@ -808,6 +807,13 @@ mod tests {
         assert_eq!(app.state(), ConnectionState::Connected);
         crate::trace::take();
         app
+    }
+
+    /// The window is not repainted while a connection stays up, so the line holds
+    /// only what does not change.
+    #[test]
+    fn the_connected_line_names_the_server_and_the_tls_version_only() {
+        assert_eq!(connected_app().detail_line(), "perde.example · TLS 1.3");
     }
 
     #[test]
