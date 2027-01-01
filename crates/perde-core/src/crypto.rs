@@ -7,8 +7,9 @@
 //! header is authenticated as associated data, and a direction-specific counter
 //! is used once per frame (replay or reordering breaks decryption).
 
-use crate::frame::{Frame, FrameError, HEADER_LEN};
-use chacha20poly1305::aead::{Aead, Payload};
+use crate::frame::{Frame, FrameError, HEADER_LEN, Wire};
+use chacha20poly1305::aead::AeadInOut;
+use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -113,85 +114,48 @@ impl SessionCipher {
     }
 
     /// Seal one frame: the payload is encrypted and the header is authenticated.
+    /// It is encrypted straight into the message, without a copy on the way.
     pub fn seal(&mut self, frame: &Frame) -> Result<Vec<u8>, CryptoError> {
-        if frame.payload.len() > crate::MAX_PAYLOAD - TAG_LEN {
-            return Err(CryptoError::Frame(FrameError::PayloadTooLarge(
-                frame.payload.len(),
-            )));
+        let len = frame.payload.len();
+        if len > crate::MAX_PAYLOAD - TAG_LEN {
+            return Err(FrameError::PayloadTooLarge(len).into());
         }
-        if frame.padding.len() > crate::MAX_PADDING {
-            return Err(CryptoError::Frame(FrameError::PaddingTooLarge(
-                frame.padding.len(),
-            )));
-        }
+        let mut out = frame.start(len + TAG_LEN)?;
         let nonce = Self::nonce_bytes(self.send_counter);
-        let ciphertext_len = frame.payload.len() + TAG_LEN;
-        let aad = header_bytes(
-            frame.kind.to_u8(),
-            frame.padding.len() as u16,
-            frame.stream_id,
-            ciphertext_len as u32,
-        );
-        let ciphertext = self
+        let (header, body) = out.split_at_mut(HEADER_LEN);
+        let (text, rest) = body.split_at_mut(len);
+        let buffer = InOutBuf::new(&frame.payload, text).map_err(|_| CryptoError::Rejected)?;
+        let tag = self
             .send
-            .encrypt(
-                &nonce.into(),
-                Payload {
-                    msg: &frame.payload,
-                    aad: &aad,
-                },
-            )
+            .encrypt_inout_detached(&nonce.into(), header, buffer)
             .map_err(|_| CryptoError::Rejected)?;
+        rest[..TAG_LEN].copy_from_slice(&tag);
         self.send_counter = self
             .send_counter
             .checked_add(1)
             .ok_or(CryptoError::CounterOverflow)?;
-        let sealed = Frame {
-            kind: frame.kind,
-            stream_id: frame.stream_id,
-            payload: ciphertext,
-            padding: frame.padding.clone(),
-        };
-        Ok(sealed.encode()?)
+        Ok(out)
     }
 
     /// Open one sealed frame from its wire bytes.
     pub fn open(&mut self, bytes: &[u8]) -> Result<Frame, CryptoError> {
-        if bytes.len() < HEADER_LEN {
-            return Err(CryptoError::Frame(FrameError::TruncatedHeader));
-        }
-        let header = &bytes[..HEADER_LEN];
-        let frame = Frame::decode(bytes)?;
+        let wire = Wire::parse(bytes)?;
+        let (text, tag) = wire
+            .payload
+            .split_last_chunk::<TAG_LEN>()
+            .ok_or(CryptoError::Rejected)?;
         let nonce = Self::nonce_bytes(self.receive_counter);
-        let plaintext = self
-            .receive
-            .decrypt(
-                &nonce.into(),
-                Payload {
-                    msg: &frame.payload,
-                    aad: header,
-                },
-            )
+        let mut payload = vec![0; text.len()];
+        let buffer = InOutBuf::new(text, &mut payload).map_err(|_| CryptoError::Rejected)?;
+        self.receive
+            .decrypt_inout_detached(&nonce.into(), &bytes[..HEADER_LEN], buffer, tag.into())
             .map_err(|_| CryptoError::Rejected)?;
         self.receive_counter = self
             .receive_counter
             .checked_add(1)
             .ok_or(CryptoError::CounterOverflow)?;
-        Ok(Frame {
-            payload: plaintext,
-            ..frame
-        })
+        Ok(wire.with_payload(payload))
     }
-}
-
-fn header_bytes(kind: u8, padding_len: u16, stream_id: u32, payload_len: u32) -> [u8; HEADER_LEN] {
-    let mut header = [0u8; HEADER_LEN];
-    header[0] = kind;
-    header[1] = 0;
-    header[2..4].copy_from_slice(&padding_len.to_be_bytes());
-    header[4..8].copy_from_slice(&stream_id.to_be_bytes());
-    header[8..12].copy_from_slice(&payload_len.to_be_bytes());
-    header
 }
 
 #[cfg(test)]
@@ -270,6 +234,35 @@ mod tests {
         // Skipping the second frame and replaying the first breaks the counter.
         assert_eq!(server.open(&first), Err(CryptoError::Rejected));
         assert!(server.open(&second).is_ok());
+    }
+
+    /// The wire form must not change: client and relay are updated separately. The
+    /// expected bytes come from the version before the payload was sealed in place.
+    #[test]
+    fn sealed_bytes_stay_the_same() {
+        let mut client = SessionCipher::client("token", &NONCE);
+        let mut all = Vec::new();
+        for len in [0, 1, 63, 64, 65, 1000, 32_768] {
+            let payload = (0..len).map(|i| (i % 251) as u8).collect();
+            all.extend(
+                client
+                    .seal(&Frame::new(FrameKind::Data, 9, payload))
+                    .unwrap(),
+            );
+        }
+        let digest = <Sha256 as sha2::Digest>::digest(&all);
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "5d7fdcd481f2d94847a4c3e28fb479ab95a3bcaeee6578dab3c65dee4b822cd1"
+        );
+    }
+
+    #[test]
+    fn a_payload_shorter_than_the_tag_is_rejected() {
+        let mut server = SessionCipher::server("token", &NONCE);
+        let bytes = Frame::new(FrameKind::Data, 1, vec![0; TAG_LEN - 1]).encode();
+        assert_eq!(server.open(&bytes.unwrap()), Err(CryptoError::Rejected));
     }
 
     #[test]

@@ -78,7 +78,7 @@ async fn application(
     let socket = TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let target = Target {
-        host: "127.0.0.1".to_owned(),
+        ip: [127, 0, 0, 1].into(),
         port: target,
     };
     ports.register(socket.local_addr().unwrap(), target);

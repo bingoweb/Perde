@@ -3,7 +3,7 @@
 //! The pure packet helpers run (and are tested) on every platform. The Windows
 //! module drives WinDivert with them; other platforms get a stub.
 
-use crate::bridge::{DnsRequest, PortMap, Target, parse_dns_packet, parse_dns_packet_v6};
+use crate::bridge::{DnsRequest, PortMap, Target, checksum, parse_dns_packet, parse_dns_packet_v6};
 use crate::health::TrafficHealth;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -61,36 +61,14 @@ pub enum Action {
     Dns(DnsRequest),
 }
 
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let (pairs, rest) = bytes.as_chunks::<2>();
-    for pair in pairs {
-        sum += u32::from(u16::from_be_bytes(*pair));
-    }
-    if let Some(rest) = rest.first() {
-        sum += u32::from(*rest) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
 fn transport_checksum(ip: &[u8], ihl: usize, protocol: u8) -> u16 {
-    let len = ip.len() - ihl;
-    let mut pseudo = Vec::with_capacity(12 + len);
-    pseudo.extend_from_slice(&ip[12..16]);
-    pseudo.extend_from_slice(&ip[16..20]);
-    pseudo.push(0);
-    pseudo.push(protocol);
-    pseudo.extend_from_slice(&(len as u16).to_be_bytes());
-    pseudo.extend_from_slice(&ip[ihl..]);
-    checksum(&pseudo)
+    let [high, low] = ((ip.len() - ihl) as u16).to_be_bytes();
+    checksum(&[&ip[12..20], &[0, protocol, high, low], &ip[ihl..]])
 }
 
 fn refresh_ipv4_and_transport(packet: &mut [u8], ihl: usize, protocol: u8) {
     packet[10..12].copy_from_slice(&[0, 0]);
-    let ip_checksum = checksum(&packet[..ihl]);
+    let ip_checksum = checksum(&[&packet[..ihl]]);
     packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
     let offset = match protocol {
         6 => ihl + 16,
@@ -149,7 +127,7 @@ pub fn handle_outbound_ipv4(packet: &mut [u8], bridge_port: u16) -> Option<Actio
         return Some(Action::Tcp {
             source_port,
             target: Target {
-                host: dest_ip.to_string(),
+                ip: dest_ip.into(),
                 port: dest_port,
             },
         });
@@ -175,7 +153,7 @@ pub fn handle_return_ipv4(packet: &mut [u8], bridge_port: u16, ports: &PortMap) 
     let Some((original, target)) = ports.original(dest_port) else {
         return false;
     };
-    let Ok(ip) = target.host.parse::<Ipv4Addr>() else {
+    let IpAddr::V4(ip) = target.ip else {
         return false;
     };
     packet[ihl + 2..ihl + 4].copy_from_slice(&original.to_be_bytes());
@@ -200,13 +178,12 @@ fn refresh_ipv6_transport(packet: &mut [u8], next_header: u8) {
         return;
     }
     packet[offset..offset + 2].copy_from_slice(&[0, 0]);
-    let mut pseudo = Vec::with_capacity(40 + upper_len);
-    pseudo.extend_from_slice(&packet[8..24]);
-    pseudo.extend_from_slice(&packet[24..40]);
-    pseudo.extend_from_slice(&(upper_len as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[0, 0, 0, next_header]);
-    pseudo.extend_from_slice(&packet[40..40 + upper_len]);
-    let mut value = checksum(&pseudo);
+    let mut value = checksum(&[
+        &packet[8..40],
+        &(upper_len as u32).to_be_bytes(),
+        &[0, 0, 0, next_header],
+        &packet[40..40 + upper_len],
+    ]);
     if next_header == 17 && value == 0 {
         value = 0xFFFF;
     }
@@ -246,7 +223,7 @@ pub fn handle_outbound_ipv6(packet: &mut [u8], bridge_port: u16) -> Option<Actio
         return Some(Action::Tcp {
             source_port,
             target: Target {
-                host: dest_ip.to_string(),
+                ip: dest_ip.into(),
                 port: dest_port,
             },
         });
@@ -268,7 +245,7 @@ pub fn handle_return_ipv6(packet: &mut [u8], bridge_port: u16, ports: &PortMap) 
     let Some((original, target)) = ports.original(dest_port) else {
         return false;
     };
-    let Ok(ip) = target.host.parse::<Ipv6Addr>() else {
+    let IpAddr::V6(ip) = target.ip else {
         return false;
     };
     packet[42..44].copy_from_slice(&original.to_be_bytes());
@@ -363,7 +340,8 @@ mod win {
             Ok(Self(handle))
         }
 
-        fn recv(&self, buffer: &mut [u8]) -> Option<(Vec<u8>, Address)> {
+        /// Wait for a packet; it stays in `buffer`, because copying each one costs.
+        fn recv<'a>(&self, buffer: &'a mut [u8]) -> Option<(&'a mut [u8], Address)> {
             let mut address = Address::default();
             let mut len = 0;
             // SAFETY: all outputs are exclusive and the buffer length is exact.
@@ -372,17 +350,17 @@ mod win {
                     self.0,
                     buffer.as_mut_ptr().cast(),
                     buffer.len().try_into().ok()?,
-                    &mut len,
-                    &mut address,
+                    &raw mut len,
+                    &raw mut address,
                 )
             };
             if !ok.as_bool() {
                 return None;
             }
-            Some((buffer.get(..len as usize)?.to_vec(), address))
+            Some((buffer.get_mut(..len as usize)?, address))
         }
 
-        fn send(&self, data: Vec<u8>, address: &Address) -> bool {
+        fn send(&self, data: &[u8], address: &Address) -> bool {
             // SAFETY: synchronous call borrows both buffers until it returns.
             unsafe {
                 sys::WinDivertSend(
@@ -450,10 +428,10 @@ mod win {
                 .name("perde-capture-out".to_owned())
                 .spawn(move || {
                     let mut buffer = vec![0u8; 65_535];
-                    while let Some((mut data, address)) = worker_out.recv(&mut buffer) {
+                    while let Some((data, address)) = worker_out.recv(&mut buffer) {
                         let action = match data.first().copied().unwrap_or(0) >> 4 {
-                            4 => handle_outbound_ipv4(&mut data, bridge_port),
-                            6 => handle_outbound_ipv6(&mut data, bridge_port),
+                            4 => handle_outbound_ipv4(data, bridge_port),
+                            6 => handle_outbound_ipv6(data, bridge_port),
                             _ => None,
                         };
                         match action {
@@ -484,9 +462,9 @@ mod win {
                                 if port != source_port {
                                     data[offset..offset + 2].copy_from_slice(&port.to_be_bytes());
                                     if ip.is_ipv4() {
-                                        super::refresh_ipv4_and_transport(&mut data, offset, 6);
+                                        super::refresh_ipv4_and_transport(data, offset, 6);
                                     } else {
-                                        super::refresh_ipv6_transport(&mut data, 6);
+                                        super::refresh_ipv6_transport(data, 6);
                                     }
                                 }
                                 if worker_out.send(data, &address) {
@@ -529,14 +507,14 @@ mod win {
                 .name("perde-capture-in".to_owned())
                 .spawn(move || {
                     let mut buffer = vec![0u8; 65_535];
-                    while let Some((mut data, address)) = worker_in.recv(&mut buffer) {
+                    while let Some((data, address)) = worker_in.recv(&mut buffer) {
                         // Unhandled packets (for example injected DNS replies) pass through unchanged.
                         match data.first().copied().unwrap_or(0) >> 4 {
                             4 => {
-                                let _ = handle_return_ipv4(&mut data, bridge_port, &worker_ports);
+                                let _ = handle_return_ipv4(data, bridge_port, &worker_ports);
                             }
                             6 => {
-                                let _ = handle_return_ipv6(&mut data, bridge_port, &worker_ports);
+                                let _ = handle_return_ipv6(data, bridge_port, &worker_ports);
                             }
                             _ => {}
                         }
@@ -569,7 +547,7 @@ mod win {
                                 interface_id: reply.interface[0],
                                 subinterface_id: reply.interface[1],
                             };
-                            if !inject_out.send(reply.packet, &address) {
+                            if !inject_out.send(&reply.packet, &address) {
                                 inject_health.record_tcp_error();
                             }
                         }
@@ -643,14 +621,14 @@ mod tests {
                 target,
             } => {
                 assert_eq!(source_port, 50000);
-                assert_eq!(target.host, "93.184.216.34");
+                assert_eq!(target.ip, IpAddr::from([93, 184, 216, 34]));
                 assert_eq!(target.port, 443);
             }
             other => panic!("unexpected {other:?}"),
         }
         assert_eq!(&packet[16..20], &[192, 168, 1, 50]);
         assert_eq!(u16::from_be_bytes([packet[22], packet[23]]), 18080);
-        assert_eq!(checksum(&packet[..20]), 0);
+        assert_eq!(checksum(&[&packet[..20]]), 0);
         assert_eq!(transport_checksum(&packet, 20, 6), 0);
     }
 
@@ -690,7 +668,7 @@ mod tests {
         ports.insert(
             50000,
             Target {
-                host: "93.184.216.34".to_owned(),
+                ip: [93, 184, 216, 34].into(),
                 port: 443,
             },
         );
@@ -705,7 +683,7 @@ mod tests {
         assert!(handle_return_ipv4(&mut reply, 18080, &ports));
         assert_eq!(&reply[12..16], &[93, 184, 216, 34]);
         assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 443);
-        assert_eq!(checksum(&reply[..20]), 0);
+        assert_eq!(checksum(&[&reply[..20]]), 0);
     }
 
     #[test]
@@ -820,7 +798,7 @@ mod tests {
             } => {
                 assert_eq!(source_port, 50000);
                 assert_eq!(target.port, 443);
-                assert_eq!(target.host, "2606:4700:4700::1111");
+                assert_eq!(target.ip, IpAddr::from(dest));
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -831,7 +809,7 @@ mod tests {
         ports.insert(
             50000,
             Target {
-                host: "2606:4700:4700::1111".to_owned(),
+                ip: dest.into(),
                 port: 443,
             },
         );

@@ -558,10 +558,10 @@ impl Tunnel {
                     .map_err(|_| TunnelError::Timeout("tls"))?
                     .map_err(|err| TunnelError::Tls(err.to_string()))?;
             let (_, connection) = tls_stream.get_ref();
-            let mut tls = TlsInfo {
+            let tls = TlsInfo {
                 version: connection
                     .protocol_version()
-                    .map_or_else(String::new, |version| format!("{version:?}")),
+                    .map_or_else(|| "unknown".to_owned(), |version| format!("{version:?}")),
                 cipher: connection
                     .negotiated_cipher_suite()
                     .map_or_else(String::new, |suite| format!("{:?}", suite.suite())),
@@ -571,9 +571,6 @@ impl Tunnel {
                         String::from_utf8_lossy(proto).into_owned()
                     }),
             };
-            if tls.version.is_empty() {
-                tls.version = "unknown".to_owned();
-            }
             let authority = if port == 443 {
                 host.clone()
             } else {

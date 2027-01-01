@@ -122,66 +122,90 @@ impl Frame {
 
     /// Encode the frame into its wire representation.
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
-        if self.payload.len() > MAX_PAYLOAD {
-            return Err(FrameError::PayloadTooLarge(self.payload.len()));
+        let mut out = self.start(self.payload.len())?;
+        out[HEADER_LEN..HEADER_LEN + self.payload.len()].copy_from_slice(&self.payload);
+        Ok(out)
+    }
+
+    /// The wire form with room for a payload of `payload_len` bytes: header and
+    /// random padding are in place, the payload is still zero.
+    pub(crate) fn start(&self, payload_len: usize) -> Result<Vec<u8>, FrameError> {
+        if payload_len > MAX_PAYLOAD {
+            return Err(FrameError::PayloadTooLarge(payload_len));
         }
-        if self.padding.len() > MAX_PADDING {
-            return Err(FrameError::PaddingTooLarge(self.padding.len()));
-        }
-        if self.padding.len() > usize::from(u16::MAX) {
-            return Err(FrameError::PaddingTooLarge(self.padding.len()));
-        }
-        let mut out = Vec::with_capacity(HEADER_LEN + self.payload.len() + self.padding.len());
         let padding_len = self.padding.len();
-        out.push(self.kind.to_u8());
-        out.push(0);
-        out.extend_from_slice(&(self.padding.len() as u16).to_be_bytes());
-        out.extend_from_slice(&self.stream_id.to_be_bytes());
-        out.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(&self.payload);
+        if padding_len > MAX_PADDING {
+            return Err(FrameError::PaddingTooLarge(padding_len));
+        }
+        let mut out = vec![0; HEADER_LEN + payload_len + padding_len];
+        out[0] = self.kind.to_u8();
+        out[2..4].copy_from_slice(&(padding_len as u16).to_be_bytes());
+        out[4..8].copy_from_slice(&self.stream_id.to_be_bytes());
+        out[8..12].copy_from_slice(&(payload_len as u32).to_be_bytes());
         if padding_len > 0 {
-            let start = out.len();
-            out.resize(start + padding_len, 0);
             use rand::RngExt;
-            rand::rng().fill(&mut out[start..]);
+            rand::rng().fill(&mut out[HEADER_LEN + payload_len..]);
         }
         Ok(out)
     }
 
     /// Decode one frame from its wire representation.
     pub fn decode(input: &[u8]) -> Result<Self, FrameError> {
-        if input.len() < HEADER_LEN {
+        let wire = Wire::parse(input)?;
+        Ok(wire.with_payload(wire.payload.to_vec()))
+    }
+}
+
+/// A checked frame whose bytes are still in the received message.
+pub(crate) struct Wire<'a> {
+    kind: FrameKind,
+    stream_id: u32,
+    pub(crate) payload: &'a [u8],
+    padding: &'a [u8],
+}
+
+impl<'a> Wire<'a> {
+    pub(crate) fn parse(input: &'a [u8]) -> Result<Self, FrameError> {
+        let Some((header, body)) = input.split_first_chunk::<HEADER_LEN>() else {
             return Err(FrameError::TruncatedHeader);
+        };
+        let [kind, flags, pad @ .., s0, s1, s2, s3, l0, l1, l2, l3] = *header;
+        let kind = FrameKind::from_u8(kind).ok_or(FrameError::UnknownKind(kind))?;
+        if flags != 0 {
+            return Err(FrameError::NonZeroFlags(flags));
         }
-        let kind = FrameKind::from_u8(input[0]).ok_or(FrameError::UnknownKind(input[0]))?;
-        if input[1] != 0 {
-            return Err(FrameError::NonZeroFlags(input[1]));
-        }
-        let padding_len = usize::from(u16::from_be_bytes([input[2], input[3]]));
-        let stream_id = u32::from_be_bytes([input[4], input[5], input[6], input[7]]);
-        let payload_len = u32::from_be_bytes([input[8], input[9], input[10], input[11]]) as usize;
+        let payload_len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
         if payload_len > MAX_PAYLOAD {
             return Err(FrameError::PayloadTooLarge(payload_len));
         }
+        let padding_len = usize::from(u16::from_be_bytes(pad));
         if padding_len > MAX_PADDING {
             return Err(FrameError::PaddingTooLarge(padding_len));
         }
-        let body_len = payload_len
-            .checked_add(padding_len)
-            .ok_or(FrameError::PayloadTooLarge(payload_len))?;
-        let end = HEADER_LEN + body_len;
-        if input.len() < end {
-            return Err(FrameError::UnexpectedEnd);
-        }
-        if input.len() > end {
-            return Err(FrameError::TrailingBytes(input.len() - end));
+        let (payload, rest) = body
+            .split_at_checked(payload_len)
+            .ok_or(FrameError::UnexpectedEnd)?;
+        let (padding, rest) = rest
+            .split_at_checked(padding_len)
+            .ok_or(FrameError::UnexpectedEnd)?;
+        if !rest.is_empty() {
+            return Err(FrameError::TrailingBytes(rest.len()));
         }
         Ok(Self {
             kind,
-            stream_id,
-            payload: input[HEADER_LEN..HEADER_LEN + payload_len].to_vec(),
-            padding: input[HEADER_LEN + payload_len..end].to_vec(),
+            stream_id: u32::from_be_bytes([s0, s1, s2, s3]),
+            payload,
+            padding,
         })
+    }
+
+    pub(crate) fn with_payload(&self, payload: Vec<u8>) -> Frame {
+        Frame {
+            kind: self.kind,
+            stream_id: self.stream_id,
+            payload,
+            padding: self.padding.to_vec(),
+        }
     }
 }
 

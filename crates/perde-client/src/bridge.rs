@@ -12,21 +12,45 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 /// A destination an application wanted to reach before the capture layer rewrote it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Target {
-    pub host: String,
+    pub ip: IpAddr,
     pub port: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Flow {
     source: SocketAddr,
     target: Target,
 }
 
+/// How long a rewritten connection may take to arrive at the bridge.
+const ARRIVAL: Duration = Duration::from_secs(30);
+/// How long a finished connection stays known. Its last data and its end are still
+/// on their way back to the application, perhaps more than once, and only a known
+/// connection gets its original address back.
+const LINGER: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    Expected(Instant),
+    Active,
+    Finished(Instant),
+}
+
+impl Stage {
+    fn is_over(self, now: Instant) -> bool {
+        match self {
+            Self::Expected(since) => now.saturating_duration_since(since) >= ARRIVAL,
+            Self::Active => false,
+            Self::Finished(since) => now.saturating_duration_since(since) >= LINGER,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Routes {
-    by_port: HashMap<u16, (Flow, Option<std::time::Instant>)>,
+    by_port: HashMap<u16, (Flow, Stage)>,
     by_flow: HashMap<Flow, u16>,
     cursor: u16,
 }
@@ -61,51 +85,65 @@ impl PortMap {
     }
 
     pub fn register(&self, source: SocketAddr, target: Target) -> Option<u16> {
+        self.register_at(source, target, Instant::now())
+    }
+
+    fn register_at(&self, source: SocketAddr, target: Target, now: Instant) -> Option<u16> {
         let flow = Flow { source, target };
         let mut routes = self.inner.lock().expect("port map");
         if let Some(port) = routes.by_flow.get(&flow) {
             return Some(*port);
         }
-        let now = std::time::Instant::now();
-        if routes.by_port.len() >= 1024 {
-            let Routes {
-                by_port, by_flow, ..
-            } = &mut *routes;
-            by_port.retain(|_, (old, since)| {
-                if since.is_some_and(|t| now.duration_since(t).as_secs() >= 30) {
+        let Routes {
+            by_port,
+            by_flow,
+            cursor,
+        } = &mut *routes;
+        if by_port.len() >= 1024 {
+            by_port.retain(|_, (old, stage)| {
+                let keep = !stage.is_over(now);
+                if !keep {
                     by_flow.remove(old);
-                    return false;
                 }
-                true
+                keep
             });
         }
         let mut port = source.port();
-        if port == self.bridge_port || routes.by_port.contains_key(&port) {
+        if let Some((old, stage)) = by_port.get(&port)
+            && stage.is_over(now)
+        {
+            by_flow.remove(old);
+            by_port.remove(&port);
+        }
+        if port == self.bridge_port || by_port.contains_key(&port) {
             port = (0..16384).find_map(|_| {
-                routes.cursor = routes.cursor.wrapping_add(1);
-                let candidate = 49152 + (routes.cursor % 16384);
-                (candidate != self.bridge_port && !routes.by_port.contains_key(&candidate))
+                *cursor = cursor.wrapping_add(1);
+                let candidate = 49152 + (*cursor % 16384);
+                (candidate != self.bridge_port && !by_port.contains_key(&candidate))
                     .then_some(candidate)
             })?;
         }
-        routes.by_flow.insert(flow.clone(), port);
-        routes.by_port.insert(port, (flow, Some(now)));
+        by_flow.insert(flow, port);
+        by_port.insert(port, (flow, Stage::Expected(now)));
         Some(port)
     }
 
+    /// Take over an arriving connection. A program may use the same port for the
+    /// same address again as soon as the connection before has finished.
     fn accept(&self, peer: SocketAddr) -> Option<Target> {
         let mut routes = self.inner.lock().expect("port map");
-        let (flow, pending) = routes.by_port.get_mut(&peer.port())?;
-        if flow.source.ip() != peer.ip() || pending.take().is_none() {
+        let (flow, stage) = routes.by_port.get_mut(&peer.port())?;
+        if flow.source.ip() != peer.ip() || matches!(stage, Stage::Active) {
             return None;
         }
-        Some(flow.target.clone())
+        *stage = Stage::Active;
+        Some(flow.target)
     }
 
     pub fn original(&self, port: u16) -> Option<(u16, Target)> {
         let routes = self.inner.lock().expect("port map");
-        let flow = &routes.by_port.get(&port)?.0;
-        Some((flow.source.port(), flow.target.clone()))
+        let (flow, _) = routes.by_port.get(&port)?;
+        Some((flow.source.port(), flow.target))
     }
 
     #[cfg(test)]
@@ -113,11 +151,12 @@ impl PortMap {
         Some(self.original(port)?.1)
     }
 
-    pub fn remove(&self, port: u16) -> Option<Target> {
+    /// The bridge has written everything; the packets still have to get through.
+    fn finish(&self, port: u16) {
         let mut routes = self.inner.lock().expect("port map");
-        let (flow, _) = routes.by_port.remove(&port)?;
-        routes.by_flow.remove(&flow);
-        Some(flow.target)
+        if let Some((_, stage)) = routes.by_port.get_mut(&port) {
+            *stage = Stage::Finished(Instant::now());
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -189,16 +228,21 @@ pub fn bind_listeners(preferred: u16) -> std::io::Result<(u16, Vec<TcpListener>)
     result
 }
 
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let (pairs, rest) = bytes.as_chunks::<2>();
-    for pair in pairs {
-        sum += u32::from(u16::from_be_bytes(*pair));
+/// Internet checksum (RFC 1071) over consecutive parts; every part but the last has
+/// an even length. Runs for every packet, so it reads in place, four bytes a step.
+pub(crate) fn checksum(parts: &[&[u8]]) -> u16 {
+    let mut sum = 0u64;
+    for part in parts {
+        let (words, rest) = part.as_chunks::<4>();
+        sum += words
+            .iter()
+            .map(|word| u64::from(u32::from_be_bytes(*word)))
+            .sum::<u64>();
+        let mut last = [0; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        sum += u64::from(u32::from_be_bytes(last));
     }
-    if let Some(rest) = rest.first() {
-        sum += u32::from(*rest) << 8;
-    }
-    while (sum >> 16) != 0 {
+    while sum >> 16 != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
     !(sum as u16)
@@ -243,7 +287,7 @@ pub fn build_udp_reply(packet: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
     out[8] = 64;
     out[12..16].copy_from_slice(&dst);
     out[16..20].copy_from_slice(&src);
-    let ip_checksum = checksum(&out[..ihl]);
+    let ip_checksum = checksum(&[&out[..ihl]]);
     out[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
 
     out[udp..udp + 2].copy_from_slice(&dest_port);
@@ -252,14 +296,8 @@ pub fn build_udp_reply(packet: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
     out[udp + 6..udp + 8].copy_from_slice(&[0, 0]);
     out[udp + 8..].copy_from_slice(answer);
 
-    let mut pseudo = Vec::with_capacity(12 + udp_len);
-    pseudo.extend_from_slice(&dst);
-    pseudo.extend_from_slice(&src);
-    pseudo.push(0);
-    pseudo.push(17);
-    pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
-    pseudo.extend_from_slice(&out[udp..]);
-    let mut udp_checksum = checksum(&pseudo);
+    let [high, low] = (udp_len as u16).to_be_bytes();
+    let mut udp_checksum = checksum(&[&dst, &src, &[0, 17, high, low], &out[udp..]]);
     if udp_checksum == 0 {
         udp_checksum = 0xFFFF;
     }
@@ -559,13 +597,13 @@ pub fn build_udp_reply_v6(packet: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
     out[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
     out[46..48].copy_from_slice(&[0, 0]);
     out[48..].copy_from_slice(answer);
-    let mut pseudo = Vec::with_capacity(40 + udp_len);
-    pseudo.extend_from_slice(&dst);
-    pseudo.extend_from_slice(&src);
-    pseudo.extend_from_slice(&(udp_len as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[0, 0, 0, 17]);
-    pseudo.extend_from_slice(&out[40..]);
-    let mut checksum = checksum(&pseudo);
+    let mut checksum = checksum(&[
+        &dst,
+        &src,
+        &(udp_len as u32).to_be_bytes(),
+        &[0, 0, 0, 17],
+        &out[40..],
+    ]);
     if checksum == 0 {
         checksum = 0xFFFF;
     }
@@ -771,6 +809,18 @@ async fn next_event(handle: &mut TcpStreamHandle, deadline: tokio::time::Instant
         .map_or(FromTunnel::End, FromTunnel::Data)
 }
 
+/// Marks the connection as finished however its handler ends.
+struct Finish {
+    ports: Arc<PortMap>,
+    port: u16,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.ports.finish(self.port);
+    }
+}
+
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
@@ -781,11 +831,14 @@ async fn handle_connection(
     let Some(target) = ports.accept(peer) else {
         return;
     };
+    let _finish = Finish {
+        ports,
+        port: peer.port(),
+    };
     let _ = stream.set_nodelay(true);
     let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
-    let Ok(mut handle) = tunnel.open_early(&target.host, target.port).await else {
+    let Ok(mut handle) = tunnel.open_early(&target.ip.to_string(), target.port).await else {
         health.record_tcp_error();
-        ports.remove(peer.port());
         return;
     };
     let (mut reader, mut writer) = stream.into_split();
@@ -834,7 +887,6 @@ async fn handle_connection(
         }
     }
     let _ = writer.shutdown().await;
-    ports.remove(peer.port());
     handle.close().await;
 }
 
@@ -879,23 +931,84 @@ mod tests {
         let ports = PortMap::new();
         let src = SocketAddr::from(([10, 0, 0, 1], 50000));
         let a = Target {
-            host: "192.0.2.1".into(),
+            ip: [192, 0, 2, 1].into(),
             port: 443,
         };
         let b = Target {
-            host: "192.0.2.2".into(),
+            ip: [192, 0, 2, 2].into(),
             port: 443,
         };
-        let one = ports.register(src, a.clone()).unwrap();
-        let two = ports.register(src, b.clone()).unwrap();
+        let one = ports.register(src, a).unwrap();
+        let two = ports.register(src, b).unwrap();
         assert_ne!(one, two);
-        assert_eq!(ports.register(src, b.clone()), Some(two));
+        assert_eq!(ports.register(src, b), Some(two));
         assert_eq!(ports.original(two), Some((50000, b)));
         assert_eq!(ports.accept(src), Some(a));
         assert!(ports.accept(src).is_none());
-        ports.remove(one);
-        ports.remove(two);
-        assert!(ports.is_empty());
+        assert_eq!(ports.original(one), Some((50000, a)));
+    }
+
+    /// The last data and the end of a connection pass the return path after the
+    /// bridge is done with it. Forgetting it at once left programs waiting for an
+    /// answer that had already arrived.
+    #[test]
+    fn a_finished_connection_stays_known_until_its_packets_are_through() {
+        let ports = PortMap::new();
+        let source = SocketAddr::from(([10, 0, 0, 1], 50000));
+        let target = |last| Target {
+            ip: [192, 0, 2, last].into(),
+            port: 80,
+        };
+        let start = Instant::now();
+        assert_eq!(ports.register_at(source, target(1), start), Some(50000));
+        assert_eq!(ports.accept(source), Some(target(1)));
+        ports.finish(50000);
+        assert_eq!(ports.original(50000), Some((50000, target(1))));
+        // The same port to the same address again is a new connection.
+        assert_eq!(ports.register_at(source, target(1), start), Some(50000));
+        assert_eq!(ports.accept(source), Some(target(1)));
+        assert_eq!(ports.accept(source), None, "in use");
+        ports.finish(50000);
+        // To another address it gets a port of its own until the old one is over.
+        let later = Instant::now() + LINGER;
+        let soon = ports.register_at(source, target(2), start).unwrap();
+        assert_ne!(soon, 50000);
+        assert_eq!(ports.register_at(source, target(3), later), Some(50000));
+        assert_eq!(ports.original(50000), Some((50000, target(3))));
+    }
+
+    #[test]
+    fn connections_that_are_over_make_room() {
+        let ports = PortMap::new();
+        let start = Instant::now();
+        let connect = |port: u16, at| {
+            let source = SocketAddr::from(([10, 0, 0, 1], port));
+            let ip = [192, 0, 2, 1].into();
+            ports.register_at(source, Target { ip, port: 443 }, at)
+        };
+        for port in 1000..2024 {
+            connect(port, start);
+        }
+        ports.accept(SocketAddr::from(([10, 0, 0, 1], 1000)));
+        connect(3000, start + ARRIVAL);
+        assert_eq!(ports.len(), 2, "the active and the new one");
+    }
+
+    #[test]
+    fn checksum_matches_the_definition() {
+        let data: Vec<u8> = (0..=255).cycle().take(1467).collect();
+        for len in [0, 1, 2, 3, 4, 7, 20, 1460, 1467] {
+            let mut sum = 0u32;
+            for pair in data[..len].chunks(2) {
+                sum += u32::from(pair[0]) << 8 | u32::from(*pair.get(1).unwrap_or(&0));
+            }
+            while sum >> 16 != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            assert_eq!(checksum(&[&data[..len]]), !(sum as u16), "{len}");
+            let (head, tail) = data[..len].split_at(len / 4 * 2);
+            assert_eq!(checksum(&[head, tail]), !(sum as u16), "{len} in parts");
+        }
     }
 
     #[test]
@@ -905,7 +1018,7 @@ mod tests {
             .register(
                 SocketAddr::from(([127, 0, 0, 1], 49153)),
                 Target {
-                    host: "example.org".into(),
+                    ip: [192, 0, 2, 1].into(),
                     port: 443,
                 },
             )
@@ -934,7 +1047,7 @@ mod tests {
         map.insert(
             53000,
             Target {
-                host: "example.com".to_owned(),
+                ip: [192, 0, 2, 1].into(),
                 port: 443,
             },
         );
@@ -942,13 +1055,11 @@ mod tests {
         assert_eq!(
             map.get(53000),
             Some(Target {
-                host: "example.com".to_owned(),
+                ip: [192, 0, 2, 1].into(),
                 port: 443
             })
         );
         assert_eq!(map.get(53001), None);
-        assert!(map.remove(53000).is_some());
-        assert!(map.is_empty());
     }
 
     #[test]
@@ -1008,7 +1119,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 53000);
         assert_eq!(u16::from_be_bytes([reply[24], reply[25]]), 24);
         assert_eq!(&reply[28..], &answer);
-        assert_eq!(checksum(&reply[..20]), 0);
+        assert_eq!(checksum(&[&reply[..20]]), 0);
     }
 
     #[test]

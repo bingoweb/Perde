@@ -52,6 +52,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.13 — 0.1.15: penceredeki yenilenmeyen çerçeve sayacı kaldırıldı
 - [x] [C] 2.14 — 0.1.16: güncelleme gelir gelmez kurulur
 - [x] [C] 2.15 — 0.1.18: kurulum kilitli sürücü dosyasında durmuyor
+- [x] [C] 2.16 — 0.1.19: sunucunun kapattığı bağlantılar takılmıyor, paket yolu hafifledi
 
 ## User queue
 
@@ -67,6 +68,10 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-01 — Claude, 2.16 (0.1.19, user: modern-tara, code and speed): `--hiz` hung on the PC with 0.1.18 running. Cause: the bridge removed a connection from `PortMap` right after its last write, while WinDivert still had the last data and FIN queued on the return path; without the entry they kept the bridge's address. 50 of 80 `Connection: close` requests got nothing within 5 s (keep-alive 75/80, the misses all detectportal.firefox.com). Entries now linger 60 s (`Stage`).
+  Also: packets handled in the receive buffer, `Target` holds an `IpAddr`, one allocation-free checksum, payloads sealed and opened without extra copies (wire bytes pinned by digest against the old code). 1500-byte packet out 319 → 177 ns, back 234 → 131 ns; 32 KB seal+open 62 → 54 µs. modern-tara `--all-lines` had 3 findings, all fixed.
+  Self-review — usability: answers arrive that were lost; Turkish: release note reread; correctness: port reuse, linger and expiry tested; security: wire form and checks unchanged, a payload shorter than its tag is refused.
+- 2027-01-01 — Claude, 2.15 released: 0.1.18 (015ef83; ci, modern, release green; installer test with the locked driver; healthz 0.1.18; seven assets). The installed 0.1.17 updated itself to it within minutes.
 - 2027-01-01 — Claude, 2.15 (0.1.18): Setup left an upgrade half done when Perde had been connected: Windows keeps `WinDivert64.sys` loaded and locked, and Setup replaced it although unchanged. It now skips a driver whose SHA-256 matches (`Differs` in `perde.iss`). Red then green with a small Setup using the same rule (locked file: exit 5 → 0; different and missing files still installed); `kurulum-denemesi.ps1` upgrades with the driver file held open. Gate `Hepsi geçti.`
   The PC runs 0.1.17 (user approved a remote install; one-off elevated task, rollback prepared but not needed; back on the tunnel within seconds). All three binaries match the release, but Setup ended with code 5 as above, so Windows' app list still says 0.1.14.
   Self-review — usability: an upgrade no longer ends in an error; Turkish: release note reread; correctness: same, different and missing file tried; security: an unreadable or different driver is still replaced.

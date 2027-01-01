@@ -324,3 +324,24 @@ Sürüm: 0.1.18 (1 Ocak 2027).
 - **Etkilenen dosyalar:** `installer/perde.iss`, `scripts/kurulum-denemesi.ps1`
 - **Test sonucu:** Aynı kuralla derlenen küçük bir kurulumda kilitli dosya eski hâlde 5, yeni hâlde 0 koduyla bitti; farklı ve eksik dosya doğru kuruldu. `kurulum-denemesi.ps1` yükseltmeyi artık kilitli sürücü dosyasıyla yapar.
 - **Kalan riskler:** İleride sürücünün kendisi değişirse dosya yine kilitli olabilir; o sürümde ayrıca ele alınmalıdır.
+
+# Perde 0.1.19 düzeltme kaydı
+
+Sürüm: 0.1.19 (1 Ocak 2027).
+
+## 1. Sunucunun kapattığı bağlantılar takılıyordu (kritik)
+
+- **Sorun:** Yanıttan hemen sonra kapanan bağlantılarda uygulama veriyi alamadan bekliyordu. Gerçek bilgisayarda `Connection: close` ile yapılan 80 istekten 50'si 5 saniyede yanıt almadı. `--hiz` ölçümü de bu yüzden ilk adımda takılıyordu.
+- **Kök neden:** Köprü işini bitirince bağlantının adres kaydını hemen siliyordu. Son veri ve kapanış paketi o sırada hâlâ geri dönüş yolundaydı; kaydı bulamayınca özgün adresleri geri konmadan gidiyor, uygulama onları tanımıyordu.
+- **Yapılan değişiklik:** Biten bağlantının kaydı 60 saniye daha durur. Aynı bağlantı noktası aynı adrese hemen yeniden kullanılabilir.
+- **Etkilenen dosyalar:** `bridge.rs`
+- **Test sonucu:** `a_finished_connection_stays_known_until_its_packets_are_through` ve `connections_that_are_over_make_room` geçti.
+- **Kalan riskler:** Bilinen yok.
+
+## 2. Paket başına gereksiz iş (düşük)
+
+- **Sorun:** Her pakette bellek ayrılıyor, adres yazıya çevrilip geri okunuyor, veri birkaç kez kopyalanıyordu.
+- **Yapılan değişiklik:** Paket okunduğu yerde işlenir, adres sayı olarak tutulur, şifreleme doğrudan iletinin içine yazar. İletinin biçimi değişmedi; eski sürümün ürettiği özetle sınanır.
+- **Etkilenen dosyalar:** `capture.rs`, `bridge.rs`, `crypto.rs`, `frame.rs`, `tunnel.rs`
+- **Test sonucu:** 1500 baytlık pakette giden yol 319 → 177 ns, dönen yol 234 → 131 ns; 32 KB çerçevenin şifrelenip açılması 62 → 54 µs (Linux, yayın derlemesi). `checksum_matches_the_definition` ve `sealed_bytes_stay_the_same` geçti.
+- **Kalan riskler:** Bilinen yok. Kazanç işlemci yükündedir; 50 Mbit/s hatta indirme hızını değiştirmesi beklenmez.
