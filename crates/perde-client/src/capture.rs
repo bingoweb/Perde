@@ -305,6 +305,20 @@ impl Capture {
 }
 
 #[cfg(windows)]
+pub use win::Tap;
+
+/// Only Windows lets Perde listen at the network card.
+#[cfg(not(windows))]
+pub struct Tap;
+
+#[cfg(not(windows))]
+impl Tap {
+    pub fn open(_: bool, _: impl FnMut(&[u8]) + Send + 'static) -> std::io::Result<Self> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(windows)]
 mod win {
     use super::{
         Action, OwnLinks, handle_outbound_ipv4, handle_outbound_ipv6, handle_return_ipv4,
@@ -324,14 +338,18 @@ mod win {
     struct SharedHandle(HANDLE);
     impl SharedHandle {
         fn new(filter: &str) -> std::io::Result<Self> {
+            Self::with(filter, 0, sys::WinDivertFlags::new())
+        }
+
+        fn with(filter: &str, priority: i16, flags: sys::WinDivertFlags) -> std::io::Result<Self> {
             let filter = std::ffi::CString::new(filter)?;
             // SAFETY: filter stays alive for the call and has a terminating NUL.
             let handle = unsafe {
                 sys::WinDivertOpen(
                     filter.as_ptr(),
                     sys::WinDivertLayer::Network,
-                    0,
-                    sys::WinDivertFlags::new(),
+                    priority,
+                    flags,
                 )
             };
             if handle.is_invalid() {
@@ -386,6 +404,51 @@ mod win {
             // SAFETY: final owner, no outstanding calls.
             unsafe {
                 let _ = sys::WinDivertClose(self.0);
+            }
+        }
+    }
+
+    /// Hears a copy of every packet in one direction; changes and delays none.
+    pub struct Tap {
+        handle: Arc<SharedHandle>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl Tap {
+        /// A packet that Perde puts back is heard only by handles behind its own, so the
+        /// network card is first in line for what comes in and last for what goes out.
+        pub fn open(
+            outgoing: bool,
+            mut hear: impl FnMut(&[u8]) + Send + 'static,
+        ) -> std::io::Result<Self> {
+            let (filter, priority) = if outgoing {
+                ("outbound and !loopback", -1_000)
+            } else {
+                ("inbound and !loopback", 1_000)
+            };
+            let flags = sys::WinDivertFlags::new().set_sniff().set_recv_only();
+            let handle = Arc::new(SharedHandle::with(filter, priority, flags)?);
+            let listener = Arc::clone(&handle);
+            let worker = std::thread::Builder::new()
+                .name("perde-tap".to_owned())
+                .spawn(move || {
+                    let mut buffer = vec![0u8; 65_535];
+                    while let Some((packet, _)) = listener.recv(&mut buffer) {
+                        hear(packet);
+                    }
+                })?;
+            Ok(Self {
+                handle,
+                worker: Some(worker),
+            })
+        }
+    }
+
+    impl Drop for Tap {
+        fn drop(&mut self) {
+            self.handle.shutdown();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
             }
         }
     }

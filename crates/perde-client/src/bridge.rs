@@ -2,8 +2,9 @@
 //! through the tunnel, and answers DNS requests.
 
 use crate::health::TrafficHealth;
+use crate::sides::{Inside, question_name};
 use crate::tunnel::{OPEN_TIMEOUT, TcpStreamHandle, Tunnel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -413,6 +414,31 @@ impl DnsCache {
         Self::default()
     }
 
+    /// The site whose name was last answered with each of these addresses. Left out
+    /// where different sites share the address: then nobody can tell.
+    #[must_use]
+    pub fn sites_of(&self, wanted: &HashSet<IpAddr>) -> HashMap<IpAddr, String> {
+        let mut found = HashMap::<IpAddr, Option<String>>::new();
+        for entry in self.entries.values() {
+            let Some(name) = question_name(&entry.answer) else {
+                continue;
+            };
+            let site = crate::sides::site(&name);
+            visit_addresses(&entry.answer, |ip| {
+                if wanted.contains(&ip) {
+                    let known = found.entry(ip).or_insert_with(|| Some(site.to_owned()));
+                    if known.as_deref() != Some(site) {
+                        *known = None;
+                    }
+                }
+            });
+        }
+        found
+            .into_iter()
+            .filter_map(|(ip, site)| Some((ip, site?)))
+            .collect()
+    }
+
     /// A cached answer that has not expired, and whether it soon will.
     #[must_use]
     pub fn get(&self, key: &[u8], now: Instant) -> Option<(Vec<u8>, bool)> {
@@ -499,6 +525,23 @@ pub fn dns_question_key(query: &[u8]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn dns_answer_ttl(answer: &[u8]) -> Option<u32> {
     visit_ttls(answer, |_, _| {})
+}
+
+/// Every address in an answer.
+fn visit_addresses(answer: &[u8], mut visit: impl FnMut(IpAddr)) {
+    visit_ttls(answer, |at, _| {
+        // TYPE and CLASS stand before the TTL, the length and the data after it.
+        let Some(data) = answer.get(at + 6..) else {
+            return;
+        };
+        match (&answer[at - 4..at - 2], &answer[at + 4..at + 6]) {
+            ([0, 1], [0, 4]) => visit(IpAddr::from(*data.first_chunk::<4>().unwrap_or(&[0; 4]))),
+            ([0, 28], [0, 16]) => {
+                visit(IpAddr::from(*data.first_chunk::<16>().unwrap_or(&[0; 16])));
+            }
+            _ => {}
+        }
+    });
 }
 
 fn visit_ttls(answer: &[u8], mut visit: impl FnMut(usize, u32)) -> Option<u32> {
@@ -737,6 +780,14 @@ pub fn dns_injection(request: &DnsRequest, answer: &[u8]) -> Option<Injection> {
     })
 }
 
+/// What the bridge tells the rest of the program, and what outlives it.
+#[derive(Debug, Clone, Default)]
+pub struct Shared {
+    pub health: Arc<TrafficHealth>,
+    pub cache: Arc<Mutex<DnsCache>>,
+    pub inside: Arc<Inside>,
+}
+
 /// Run the bridge: accept rewritten TCP connections on the listeners, answer DNS requests.
 pub async fn run(
     listeners: Vec<TcpListener>,
@@ -744,9 +795,13 @@ pub async fn run(
     ports: Arc<PortMap>,
     mut dns_rx: mpsc::Receiver<DnsRequest>,
     inject_tx: InjectSender,
-    health: Arc<TrafficHealth>,
-    cache: Arc<Mutex<DnsCache>>,
+    shared: Shared,
 ) {
+    let Shared {
+        health,
+        cache,
+        inside,
+    } = shared;
     let desk = Arc::new(DnsDesk {
         cache,
         asked: Mutex::default(),
@@ -773,6 +828,7 @@ pub async fn run(
     for listener in listeners {
         let tunnel = Arc::clone(&tunnel);
         let ports = Arc::clone(&ports);
+        let inside = Arc::clone(&inside);
         let listener_health = Arc::clone(&health);
         set.spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -786,9 +842,10 @@ pub async fn run(
                 };
                 let tunnel = Arc::clone(&tunnel);
                 let ports = Arc::clone(&ports);
+                let inside = Arc::clone(&inside);
                 let connection_health = Arc::clone(&listener_health);
                 connections.spawn(async move {
-                    handle_connection(stream, peer, tunnel, ports, connection_health).await;
+                    handle_connection(stream, peer, tunnel, ports, inside, connection_health).await;
                 });
             }
         });
@@ -840,6 +897,7 @@ async fn handle_connection(
     peer: SocketAddr,
     tunnel: Arc<Tunnel>,
     ports: Arc<PortMap>,
+    inside: Arc<Inside>,
     health: Arc<TrafficHealth>,
 ) {
     let Some(target) = ports.accept(peer) else {
@@ -849,6 +907,7 @@ async fn handle_connection(
         ports,
         port: peer.port(),
     };
+    let mut follow = inside.follow(target.ip);
     let _ = stream.set_nodelay(true);
     let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
     let Ok(mut handle) = tunnel.open_early(&target.ip.to_string(), target.port).await else {
@@ -874,6 +933,7 @@ async fn handle_connection(
                             health.record_tcp_error();
                             break;
                         }
+                        follow.sent(&buf[..read]);
                         // Before the target is reached this proves nothing yet.
                         if handle.is_open() {
                             health.record_tcp_ok();
@@ -894,6 +954,7 @@ async fn handle_connection(
                         health.record_tcp_error();
                         break;
                     }
+                    follow.received(chunk.len());
                     health.record_tcp_ok();
                 }
                 FromTunnel::End => break,
@@ -938,6 +999,37 @@ mod tests {
         packet.extend_from_slice(&udp);
         packet.extend_from_slice(&query);
         packet
+    }
+
+    /// A name is shown only when it can be no other.
+    #[test]
+    fn an_address_shared_by_different_sites_has_no_name() {
+        let answer = |name: &str, ip: [u8; 4]| {
+            let mut answer = vec![0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+            for label in name.split('.') {
+                answer.push(label.len() as u8);
+                answer.extend(label.as_bytes());
+            }
+            answer.extend([0, 0, 1, 0, 1, 0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 0, 0, 4]);
+            answer.extend(ip);
+            answer
+        };
+        let mut cache = DnsCache::new();
+        for (name, ip) in [
+            ("www.one.com", [1, 1, 1, 9]),
+            ("img.one.com", [1, 1, 1, 9]),
+            ("one.com", [1, 1, 1, 8]),
+            ("two.com", [1, 1, 1, 8]),
+        ] {
+            let answer = answer(name, ip);
+            let mut query = answer[..answer.len() - 16].to_vec();
+            query[2..8].copy_from_slice(&[1, 0, 0, 1, 0, 0]);
+            let key = dns_cache_key(&query).expect("key");
+            cache.insert(key, answer, Instant::now());
+        }
+        let wanted = [[1, 1, 1, 9], [1, 1, 1, 8], [1, 1, 1, 7]].map(IpAddr::from);
+        let sites = cache.sites_of(&wanted.into());
+        assert_eq!(sites, HashMap::from([(wanted[0], "one.com".to_owned())]));
     }
 
     #[test]

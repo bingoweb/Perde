@@ -93,8 +93,10 @@ async fn application(
             ports,
             dns_rx,
             inject,
-            health,
-            Arc::default(),
+            bridge::Shared {
+                health,
+                ..Default::default()
+            },
         )
         .await;
     });
@@ -242,8 +244,10 @@ async fn the_same_question_is_asked_once_and_survives_a_reconnect() {
             Arc::default(),
             dns_rx,
             inject,
-            Arc::default(),
-            Arc::clone(&cache),
+            bridge::Shared {
+                cache: Arc::clone(&cache),
+                ..Default::default()
+            },
         ));
         for id in &ids {
             dns.send(captured(*id)).await.unwrap();

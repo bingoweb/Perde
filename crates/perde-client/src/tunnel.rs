@@ -1927,8 +1927,7 @@ mod tests {
                 Arc::default(),
                 rx,
                 tx,
-                Arc::new(crate::health::TrafficHealth::new()),
-                Arc::default(),
+                crate::bridge::Shared::default(),
             ));
             tokio::task::yield_now().await;
             bridge.abort();

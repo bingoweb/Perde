@@ -126,6 +126,29 @@ small { font-size: 14px; color: var(--soft); }
 #strip { display: grid; grid-template-columns: repeat(48, minmax(0, 1fr)); gap: 2px; height: 12px; margin: 11px 0 8px; border-radius: 6px; overflow: hidden; }
 #strip i { background: var(--k); }
 
+#sides { min-height: 100%; padding: 34px 34px 24px; display: grid; grid-template-rows: auto auto 1fr auto; }
+#sides h1 { font-size: 32px; font-weight: 500; letter-spacing: -.018em; }
+#sidesMeaning { margin: 6px 0 22px; color: #b2c0cd; max-width: 46em; text-wrap: pretty; }
+#pair { display: grid; grid-template-columns: 1fr 1fr; }
+#pair > :first-child { padding-right: 32px; border-right: 1px solid #ffffff24; }
+#pair > :last-child { padding-left: 32px; }
+#pair h2 { font-size: 18px; font-weight: 500; color: var(--ink); }
+#pair h3 { margin: 20px 0 4px; font-size: 13px; font-weight: 400; color: var(--soft); }
+.trace { position: relative; height: 200px; margin: 14px 0 18px; overflow: hidden; }
+.trace canvas { position: absolute; left: 0; top: 0; height: 100%; will-change: transform; }
+#pair dl { display: flex; gap: 40px; margin-bottom: 14px; }
+#pair dd { font: 40px/1.1 var(--numbers); font-variant-numeric: tabular-nums; }
+#pair .good { color: var(--good); }
+#pair .bad { color: var(--bad); }
+#pair li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: baseline; padding: 7px 0; border-top: 1px solid var(--line); }
+#pair li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#pair #realList li { grid-template-columns: 9px minmax(0, 1fr) auto; }
+#realList i { width: 9px; height: 9px; border-radius: 50%; }
+#realList b { font: 16px var(--numbers); font-variant-numeric: tabular-nums; }
+#realEmpty, #seenFailed { color: var(--soft); max-width: 26em; text-wrap: pretty; }
+#sample { display: block; height: 1.45em; overflow: hidden; color: #8a9db0; font: 14px/1.45 Consolas, monospace; word-spacing: .1em; }
+#axis { margin-top: 18px; font-size: 13px; color: var(--faint); }
+
 #activity, #settings { padding: 34px 34px 40px; max-width: 1100px; }
 #activity h1, #settings h1 { font-size: 32px; font-weight: 500; letter-spacing: -.018em; margin-bottom: 20px; }
 #week { display: grid; grid-template-columns: 1fr 1fr; gap: 34px; margin-bottom: 30px; }
@@ -164,9 +187,14 @@ small { font-size: 14px; color: var(--soft); }
   .panel, #today { padding: 12px 30px 20px; }
   #today::before { display: none; }
   #week { grid-template-columns: minmax(0, 1fr); }
+  #pair { grid-template-columns: minmax(0, 1fr); gap: 26px; }
+  #pair > :first-child { padding-right: 0; padding-bottom: 26px; border-right: 0; border-bottom: 1px solid #ffffff24; }
+  #pair > :last-child { padding-left: 0; }
+  .trace { height: 130px; }
   #hours span:nth-child(even) { display: none; }
 }
 @media (height <= 700px) and (width > 860px) {
+  .trace { height: 130px; }
   #protection { grid-template-rows: minmax(330px, 1fr) auto auto; }
   #headline { padding-top: 20px; }
   #headline h1 { font-size: 38px; margin-top: 10px; }

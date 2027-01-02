@@ -16,6 +16,7 @@ pub mod panel;
 pub mod paths;
 #[cfg(windows)]
 pub mod screen;
+pub mod sides;
 pub mod speed;
 pub mod standby;
 pub mod text;
@@ -224,8 +225,10 @@ pub fn smoke(seconds: u64, config_override: Option<&str>) {
                 ports,
                 dns_rx,
                 inject_tx,
-                health,
-                std::sync::Arc::default(),
+                crate::bridge::Shared {
+                    health,
+                    ..Default::default()
+                },
             )
             .await;
         });

@@ -3,6 +3,7 @@
 import { TEXT, duration } from './texts.js';
 import { isInFront, onBeat } from './beat.js';
 import { createEarth } from './earth.js';
+import { createSides } from './sides.js';
 
 const $ = (id) => document.getElementById(id);
 const body = document.body;
@@ -19,6 +20,7 @@ const MARKS = {
 };
 const ICONS = {
   protection: 'M12 3l7.5 2.7v5.7c0 4.6-3.2 7.8-7.5 9.6-4.3-1.8-7.5-5-7.5-9.6V5.7z',
+  sides: 'M12 4v16M3.5 8h5M3.5 12h5M3.5 16h5M15.5 8h5M15.5 12h3M15.5 16h4',
   activity: 'M5 20V11M12 20V4M19 20v-6',
   settings: 'M4 7h9M19 7h1M4 17h1M11 17h9M13.4 7a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0-5.2 0M5.4 17a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0-5.2 0',
 };
@@ -61,6 +63,8 @@ const clock = (seconds) =>
 
 // ---- Pages
 
+const sides = createSides({ make, setText, number, ask, still });
+
 function setPage(name) {
   for (const page of Object.keys(TEXT.nav)) $(page).hidden = page !== name;
   for (const button of $('nav').children) {
@@ -68,6 +72,7 @@ function setPage(name) {
     else button.removeAttribute('aria-current');
   }
   earth?.setVisible(name === 'protection');
+  sides.setVisible(name === 'sides');
   if (name === 'protection') drawChart();
   if (name === 'activity') drawWeek();
 }
@@ -105,6 +110,7 @@ function setState(state, kill, problem) {
   setText(document.querySelector('#power span'), action);
   $('mark').setAttribute('d', MARKS[state]);
   earth?.setState(state);
+  sides.setState(state);
 }
 
 function fact(label) {
@@ -353,6 +359,13 @@ write('#span span:first-child', TEXT.minuteAgo);
 write('#span span:last-child', TEXT.now);
 write('#today h2', TEXT.today);
 write('#day h2', TEXT.last24);
+write('#sides h1', TEXT.sides.title);
+write('#sidesMeaning', TEXT.sides.meaning);
+write('#pair > :first-child h2', TEXT.sides.seen);
+write('#pair > :last-child h2', TEXT.sides.real);
+write('#pair h3', TEXT.sides.sample);
+write('#seenFailed', TEXT.sides.failed);
+write('#axis', TEXT.sides.axis);
 write('#activity h1', TEXT.activity);
 write('#week div:first-child h2', TEXT.blocked);
 write('#week > div:last-child h2', TEXT.weekData);
@@ -416,6 +429,7 @@ function takeLive(message) {
 function take(message) {
   if (message.t === 'all') takeAll(message);
   else if (message.t === 'live') takeLive(message);
+  else if (message.t === 'sides') sides.take(message);
   else if (message.t === 'clouds') {
     earth?.setClouds(`clouds.jpg?${message.at}`);
     setText($('sources'), `${TEXT.sources} ${TEXT.clouds(clock(message.at))}`);

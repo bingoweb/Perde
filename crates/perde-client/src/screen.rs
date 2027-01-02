@@ -32,6 +32,7 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "screen.css" => file!("screen.css", "text/css; charset=utf-8"),
         "screen.js" => file!("screen.js", "text/javascript; charset=utf-8"),
         "beat.js" => file!("beat.js", "text/javascript; charset=utf-8"),
+        "sides.js" => file!("sides.js", "text/javascript; charset=utf-8"),
         "earth.js" => file!("earth.js", "text/javascript; charset=utf-8"),
         "texts.js" => file!("texts.js", "text/javascript; charset=utf-8"),
         "three.module.min.js" => file!("three.module.min.js", "text/javascript; charset=utf-8"),
@@ -795,6 +796,7 @@ mod tests {
             "screen.js",
             "beat.js",
             "earth.js",
+            "sides.js",
             "texts.js",
         ]
         .map(text)

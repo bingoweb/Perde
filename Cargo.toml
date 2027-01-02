@@ -23,7 +23,9 @@ webpki-roots = "1.0.12"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 windivert-sys = "=0.10.0"
 ed25519-dalek = "3.0.0"
-chacha20poly1305 = "0.11.0"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+zeroize = "1.9.2"
 base64 = "0.23.1"
 ureq = { version = "3.6.1", default-features = false, features = ["rustls"] }
 socket2 = "0.6.7"

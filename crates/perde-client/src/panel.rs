@@ -17,6 +17,8 @@ pub enum Command {
     Toggle,
     KillSwitch(bool),
     AutoStart(bool),
+    /// The page with both sides is open, or no longer.
+    Compare(bool),
     /// Open the form with the server address and the token, which the screen never sees.
     Server,
 }
@@ -31,6 +33,7 @@ pub fn parse(line: &str) -> Option<Command> {
         "toggle" => Command::Toggle,
         "kill" => Command::KillSwitch(on()?),
         "auto" => Command::AutoStart(on()?),
+        "compare" => Command::Compare(on()?),
         "server" => Command::Server,
         _ => return None,
     })
@@ -438,6 +441,7 @@ mod tests {
                 r#"{"c":"auto","on":false}"#,
                 Some(Command::AutoStart(false)),
             ),
+            (r#"{"c":"compare","on":true}"#, Some(Command::Compare(true))),
             (r#"{"c":"server"}"#, Some(Command::Server)),
             (r#"{"c":"kill"}"#, None),
             (r#"{"c":"kill","on":"no"}"#, None),

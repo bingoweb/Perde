@@ -491,6 +491,60 @@ async fn keys_include_the_client_nonce() {
     assert_eq!(client.recv().await.kind, FrameKind::OpenOk);
 }
 
+/// A client that offers one-time keys gets them, and the relay keeps up with a session
+/// long enough for the keys to be turned.
+#[tokio::test]
+async fn one_time_keys_carry_a_long_session() {
+    use perde_core::exchange::{ANSWER_LEN, Offer};
+    let port = echo_server().await;
+    let relay = start_relay("tok", vec![port], true, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = connect(relay).await;
+    let challenge = recv(&mut ws).await;
+    let offer = Offer::new("tok", &challenge.payload).expect("offer");
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Auth, 0, offer.auth().to_vec()),
+    )
+    .await;
+    let ok = recv(&mut ws).await;
+    assert_eq!(ok.kind, FrameKind::AuthOk);
+    assert_eq!(ok.payload.len(), 1 + ANSWER_LEN);
+    assert_eq!(ok.payload[0], perde_core::FEATURES);
+    let cipher = offer.finish("tok", &ok.payload[1..]).expect("the relay");
+    let mut client = Client { ws, cipher };
+    let open = Frame::new(FrameKind::Open, 1, open_payload("127.0.0.1", port));
+    client.send(&open).await;
+    assert_eq!(client.recv().await.kind, FrameKind::OpenOk);
+    for number in 0..5_000u32 {
+        let text = number.to_be_bytes().to_vec();
+        client
+            .send(&Frame::new(FrameKind::Data, 1, text.clone()))
+            .await;
+        let mut back = Vec::new();
+        while back.len() < text.len() {
+            let frame = client.recv().await;
+            if frame.kind == FrameKind::Data {
+                back.extend(frame.payload);
+            }
+        }
+        assert_eq!(back, text);
+    }
+}
+
+#[tokio::test]
+async fn one_time_keys_with_a_wrong_token_are_refused() {
+    let relay = start_relay("tok", vec![80], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut ws = connect(relay).await;
+    let challenge = recv(&mut ws).await;
+    let offer = perde_core::exchange::Offer::new("other", &challenge.payload).expect("offer");
+    send(
+        &mut ws,
+        &Frame::new(FrameKind::Auth, 0, offer.auth().to_vec()),
+    )
+    .await;
+    assert_eq!(recv(&mut ws).await.kind, FrameKind::AuthFail);
+}
+
 #[tokio::test]
 async fn a_client_nonce_the_proof_does_not_cover_is_refused() {
     let relay = start_relay("tok", vec![80], false, "127.0.0.1:1".parse().unwrap()).await;

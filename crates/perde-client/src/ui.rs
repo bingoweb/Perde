@@ -65,6 +65,8 @@ mod platform {
     /// Polls between two looks at the counters, and between two saves of them.
     const LOOK_EVERY: u32 = 10;
     const SAVE_EVERY: u32 = 600;
+    /// Polls between two messages of the page that compares both sides.
+    const COMPARE_EVERY: u32 = 2;
     /// After more crashes than this the plain window takes over until the next start.
     const MAX_CRASHES: u32 = 3;
 
@@ -780,6 +782,8 @@ mod platform {
         match command {
             Command::Hello => {
                 with_ui(|ui| {
+                    // A page that starts again asks again.
+                    ui.app.compare(false);
                     ui.told = ui.app.history().mark();
                     if let Some(panel) = &ui.panel {
                         panel.send(panel::all(&ui.app));
@@ -806,6 +810,9 @@ mod platform {
                 if on || confirmed(text::CONFIRM_AUTO_START) {
                     switch(|config| config.auto_start = on);
                 }
+            }
+            Command::Compare(on) => {
+                with_ui(|ui| ui.app.compare(on));
             }
             Command::Server => {
                 with_ui(|ui| {
@@ -841,9 +848,15 @@ mod platform {
                 }
                 panel.send(panel::live(&ui.app));
             }
+            if ui.polls.is_multiple_of(COMPARE_EVERY)
+                && let Some(message) = ui.app.comparison()
+            {
+                panel.send(message);
+            }
             let ended = panel.ended();
             if let Some(end) = ended {
                 ui.panel = None;
+                ui.app.compare(false);
                 ui.crashes += u32::from(end == End::Crashed);
                 ui.plain |= end == End::NeverReady || ui.crashes > MAX_CRASHES;
             }
@@ -888,6 +901,7 @@ mod platform {
         };
         // The new version opens its own screen and goes on counting.
         let had_panel = ui.panel.take().is_some();
+        ui.app.compare(false);
         ui.app.save_history();
         let shown = unsafe { IsWindowVisible(hwnd) } != 0;
         // The old window must not stand frozen beside the new one.
@@ -983,6 +997,7 @@ mod platform {
             tray.remove();
         }
         ui.panel = None;
+        ui.app.compare(false);
         ui.app.save_history();
         let restored = ui.app.shutdown();
         ui.fonts.destroy();

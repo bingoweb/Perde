@@ -41,7 +41,7 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 ## 6. Veri ve gizlilik
 
 - Bilgisayarda yalnız yapılandırma saklanır: sunucu adresi ve tünel token'ı `%APPDATA%\Perde\config.json` içinde, yalnız kullanıcıya açık; geçici durum bellekten.
-- Ekranın geçmişi için yarım saatlik toplamlar (indirilen, gönderilen, engellenen, korunan süre) en çok 8 gün programın yanındaki `state/history.json` içinde tutulur. Site adı ve adres yazılmaz; hiçbir yere gönderilmez.
+- Ekranın geçmişi için yarım saatlik toplamlar (indirilen, gönderilen, engellenen, korunan süre) en çok 8 gün programın yanındaki `state/history.json` içinde tutulur. Site adı ve adres yazılmaz; hiçbir yere gönderilmez. "Görünen" sayfası açıkken site adları ve adresler bellekte en çok 30 saniye tutulur (ADR-0017).
 - VPS'te trafik içeriği saklanmaz, log tutulmaz (yalnız servis başlangıç/hata logu sistem günlüğünde).
 - Hiçbir kişisel veri, çerez, gezinme geçmişi ya da öğrenci verisi toplanmaz; hiçbir veri üçüncü tarafa gönderilmez.
 - Gizli anahtarlar ve token'lar depoya girmez; örnek yapılandırma `*.example` adıyla yalnız yer tutucu içerir.

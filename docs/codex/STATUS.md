@@ -57,6 +57,8 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.18 — 0.1.21: DNS sunucuda çözülür, tünelin adı gizlenir (ADR-0014)
 - [x] [C] 2.19 — 0.1.22: çözücünün hızı ve kısıtları, açılışta Google'a sorulmaması
 - [x] [C] 2.20 — 0.1.23: canlı ekran (ADR-0015)
+- [x] [C] 2.21 — 0.1.24: sağlayıcının gözünden sayfası, tek kullanımlık anahtarın sunucu yanı (ADR-0016, ADR-0017)
+- [ ] [C] 2.22 — 0.1.25: tek kullanımlık anahtarın istemci yanı
 
 ## User queue
 
@@ -72,6 +74,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-02 — Claude, 2.21 (0.1.24, user: impressive niche features, choice and quality left to Claude; no local mode without the VPS): `exchange.rs` (X25519 + ML-KEM-768, both shares proven with the token, keys turned forward every 4096 frames); the relay takes it from a client whose Auth has that length and keeps serving older ones. The client follows in 2.22 after a trial against the live relay. `sides.rs`: two sniffing WinDivert handles around Perde's own, names and addresses readable outside next to the bytes of each site inside. Tried on the PC beside the installed Perde: three sites and a download showed no name and only the tunnel's address (and one 28-byte cFosSpeed packet); 156 ms of CPU in 15 s.
 - 2027-01-02 — Claude, 2.20 (0.1.23, user: a professional, realistic screen with nothing but real data; mockup approved): the screen is a second, non-elevated process of the same exe (`--ekran`, WebView2, three.js) behind a checked named pipe (ADR-0015). Engine side: byte, block and outage counters, `state/history.json` with half-hour totals for 8 days. Kill switch and auto-start can be switched off from the screen only after the elevated program's own question; token and address never reach it. The old window stays for the server form and as the fallback. Measured on the PC in a separate copy (`docs/EKRAN-PLANI.md`). The list of blocked names is marked with RA=0 (`rpz-signal-nxdomain-ra`), which the client counts and puts right; install `deploy/unbound-perde.conf` on the VPS only after the client has updated itself. Not tried yet: sleep and wake, a change of Wi-Fi, start at logon. The first push failed on the Linux gate (`screen.rs` is used on Windows alone and counted as dead code there); now compiled on Windows only, and the Linux clippy belongs to the checks before a push.
 - 2027-01-01 — Claude, 2.19 (0.1.22, user: tune the resolver, more privacy without losing speed): Unbound answers names of the last three days within 50 ms, keeps its cache in `/run` over a restart, is warmed every three hours, runs sandboxed; list is now HaGeZi Normal; private addresses are removed from answers. Already installed on the VPS with `deploy/install-dns.sh`. Client: Google's DoH is asked only after a 400 ms head start for Cloudflare. Side by side on the VPS: expired names 95–102 → 38–43 ms median, 219–270 → 52 ms p90.
   Checked what leaves the PC outside the tunnel: one idle minute held only the tunnel and small UDP packets (about two a minute) to a server that cFosSpeed (`spd.exe`) also contacts; no socket owns them, so its driver is the likely sender. Not changed.

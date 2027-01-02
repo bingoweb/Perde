@@ -9,6 +9,7 @@ use crate::health::TrafficHealth;
 use crate::history::{self, History, Totals};
 use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
+use crate::sides::{Inside, Look};
 use crate::standby::{self, Standby};
 use crate::tunnel::{Tunnel, TunnelError};
 use crate::watchdog;
@@ -152,6 +153,9 @@ pub struct App {
     /// Silence the next tunnel is allowed before it gets a rival.
     patience: Duration,
     traffic: Option<Traffic>,
+    /// What the programs send through the tunnel, for the page that shows it.
+    inside: Arc<Inside>,
+    look: Option<Look>,
     /// Set by the update check once a newer release is downloaded.
     update_staged: Arc<AtomicBool>,
     history: History,
@@ -194,6 +198,8 @@ impl App {
             connected_at: None,
             patience: standby::PATIENCE,
             traffic: None,
+            inside: Arc::default(),
+            look: None,
             update_staged: Arc::default(),
             history: history::load(
                 &history::path(),
@@ -289,6 +295,20 @@ impl App {
 
     pub fn save_history(&self) {
         history::save(&history::path(), &self.history);
+    }
+
+    /// Start or end comparing what the provider sees with what really happens.
+    pub fn compare(&mut self, on: bool) {
+        if on != self.look.is_some() {
+            self.look = on.then(|| Look::open(&self.inside));
+        }
+    }
+
+    /// What happened on both sides since the last call, while someone compares.
+    #[must_use]
+    pub fn comparison(&self) -> Option<String> {
+        let relay = self.tunnel.as_ref().map(|tunnel| tunnel.server().ip());
+        Some(self.look.as_ref()?.message(relay, &self.dns_cache))
     }
 
     /// True when the present attempt follows a failed one or a lost connection.
@@ -750,19 +770,13 @@ impl App {
         )
         .map_err(TrafficError::Capture)?;
         let bridge_tunnel = Arc::clone(&tunnel);
-        let bridge_health = Arc::clone(&health);
-        let dns_cache = Arc::clone(&self.dns_cache);
+        let shared = bridge::Shared {
+            health: Arc::clone(&health),
+            cache: Arc::clone(&self.dns_cache),
+            inside: Arc::clone(&self.inside),
+        };
         let bridge = self.rt().spawn(async move {
-            bridge::run(
-                listeners,
-                bridge_tunnel,
-                ports,
-                dns_rx,
-                inject_tx,
-                bridge_health,
-                dns_cache,
-            )
-            .await;
+            bridge::run(listeners, bridge_tunnel, ports, dns_rx, inject_tx, shared).await;
         });
         self.traffic = Some(Traffic {
             capture,

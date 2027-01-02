@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use perde_core::crypto::SessionCipher;
+use perde_core::exchange;
 use perde_core::frame::{Frame, FrameKind, HEADER_LEN, parse_open_payload};
 use perde_core::{FEATURES, HANDSHAKE_VERSION, MAX_PADDING, MAX_PAYLOAD, PROTOCOL_VERSION, flow};
 use std::collections::HashMap;
@@ -215,17 +216,21 @@ async fn recv_sealed(
     }
 }
 
-/// What the keys of a session are derived from, if the answer proves the token.
-/// A client up to 0.1.12 answers with the proof alone; a newer one adds a nonce of
-/// its own, which the proof and the keys cover.
-fn proven_salt(token: &str, challenge: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
+/// Check a client's answer to the Challenge; gives back the session and the payload of
+/// AuthOk. A client up to 0.1.12 answers with the proof alone, one up to 0.1.24 adds a
+/// nonce of its own, a newer one offers one-time keys.
+fn admit(token: &str, challenge: &[u8], answer: &[u8]) -> Option<(SessionCipher, Vec<u8>)> {
+    if answer.len() == exchange::AUTH_LEN {
+        let (cipher, share) = exchange::accept(token, challenge, answer)?;
+        return Some((cipher, [&[FEATURES], share.as_slice()].concat()));
+    }
     let (proof, own) = answer.split_at_checked(auth::NONCE_LEN)?;
     let salt = match own.len() {
         0 => challenge.to_vec(),
         auth::NONCE_LEN => [challenge, own].concat(),
         _ => return None,
     };
-    auth::verify(token, &salt, proof).then_some(salt)
+    auth::verify(token, &salt, proof).then(|| (SessionCipher::server(token, &salt), vec![FEATURES]))
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
@@ -236,21 +241,20 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
     // An unauthenticated peer must answer within 10 seconds or the socket is closed.
     let auth_result = tokio::time::timeout(Duration::from_secs(10), recv_raw(&mut socket)).await;
-    let salt = match auth_result {
+    let admitted = match auth_result {
         Ok(Some(Ok(frame))) if frame.kind == FrameKind::Auth && frame.stream_id == 0 => {
-            proven_salt(&state.config.token, &challenge, &frame.payload)
+            admit(&state.config.token, &challenge, &frame.payload)
         }
         _ => None,
     };
-    let Some(salt) = salt else {
+    let Some((mut cipher, reply)) = admitted else {
         send_raw(&mut socket, FrameKind::AuthFail, 0, Vec::new()).await;
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
-    if !send_raw(&mut socket, FrameKind::AuthOk, 0, vec![FEATURES]).await {
+    if !send_raw(&mut socket, FrameKind::AuthOk, 0, reply).await {
         return;
     }
-    let mut cipher = SessionCipher::server(&state.config.token, &salt);
 
     // Only this loop writes the WebSocket. An outstanding dial reserves its id
     // but never blocks unrelated streams. Dropping the set cancels every worker.

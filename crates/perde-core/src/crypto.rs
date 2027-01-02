@@ -6,21 +6,30 @@
 //! ciphertext. Every payload is sealed with ChaCha20-Poly1305, the 12-byte frame
 //! header is authenticated as associated data, and a direction-specific counter
 //! is used once per frame (replay or reordering breaks decryption).
+//!
+//! Sessions with one-time keys (`exchange.rs`) also turn each key forward as they go:
+//! whoever takes the running program's keys cannot open what was sent before.
 
 use crate::frame::{Frame, FrameError, HEADER_LEN, Wire};
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::aead::inout::InOutBuf;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
-type HmacSha256 = Hmac<Sha256>;
+pub(crate) type HmacSha256 = Hmac<Sha256>;
 
 /// Length of the Poly1305 authentication tag appended to every sealed payload.
 pub const TAG_LEN: usize = 16;
 const KEY_LEN: usize = 32;
 const INFO_CLIENT_TO_SERVER: &[u8] = b"perde-e2e-v1 c2s";
 const INFO_SERVER_TO_CLIENT: &[u8] = b"perde-e2e-v1 s2c";
+const INFO_ONE_TIME_C2S: &[u8] = b"perde-e2e-v3 c2s";
+const INFO_ONE_TIME_S2C: &[u8] = b"perde-e2e-v3 s2c";
+const INFO_NEXT: &[u8] = b"perde-e2e-v3 next";
+/// Frames sealed with one key before it is turned forward.
+const TURN_EVERY: u64 = 4_096;
 
 /// Error returned when a frame cannot be sealed or opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,12 +84,51 @@ fn derive_keys(token: &str, nonce: &[u8]) -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
     (c2s, s2c)
 }
 
+/// The key of one direction and the number of frames it has seen.
+struct Direction {
+    cipher: ChaCha20Poly1305,
+    counter: u64,
+    /// Kept only by a session whose keys are turned forward.
+    key: Option<Zeroizing<[u8; KEY_LEN]>>,
+}
+
+impl Direction {
+    fn new(key: [u8; KEY_LEN], turns: bool) -> Self {
+        let key = Zeroizing::new(key);
+        Self {
+            cipher: ChaCha20Poly1305::new((&*key).into()),
+            counter: 0,
+            key: turns.then_some(key),
+        }
+    }
+
+    /// Count the frame just done. Both sides turn the key after the same one.
+    fn advance(&mut self) -> Result<(), CryptoError> {
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .ok_or(CryptoError::CounterOverflow)?;
+        if let Some(key) = &mut self.key
+            && self.counter.is_multiple_of(TURN_EVERY)
+        {
+            // There is no way back from the next key to this one.
+            *key = Zeroizing::new(hkdf_expand(key, INFO_NEXT));
+            self.cipher = ChaCha20Poly1305::new((&**key).into());
+        }
+        Ok(())
+    }
+}
+
+fn nonce_bytes(counter: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_be_bytes());
+    nonce
+}
+
 /// One direction-pair of keys and counters for an authenticated tunnel session.
 pub struct SessionCipher {
-    send: ChaCha20Poly1305,
-    receive: ChaCha20Poly1305,
-    send_counter: u64,
-    receive_counter: u64,
+    sealer: Sealer,
+    opener: Opener,
 }
 
 impl SessionCipher {
@@ -88,31 +136,66 @@ impl SessionCipher {
     #[must_use]
     pub fn client(token: &str, nonce: &[u8]) -> Self {
         let (c2s, s2c) = derive_keys(token, nonce);
-        Self::from_keys(&c2s, &s2c)
+        Self::from_keys(c2s, s2c, false)
     }
 
     /// Relay side: sends with the s2c key, receives with the c2s key.
     #[must_use]
     pub fn server(token: &str, nonce: &[u8]) -> Self {
         let (c2s, s2c) = derive_keys(token, nonce);
-        Self::from_keys(&s2c, &c2s)
+        Self::from_keys(s2c, c2s, false)
     }
 
-    fn from_keys(send_key: &[u8; KEY_LEN], receive_key: &[u8; KEY_LEN]) -> Self {
+    /// Keys from the secrets of this connection alone, bound to the token and to
+    /// everything both sides said.
+    fn one_time(token: &str, secrets: &[u8; 64], said: &[u8]) -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
+        let input = Zeroizing::new([secrets, token.as_bytes()].concat());
+        let prk = Zeroizing::new(hkdf_extract(&Sha256::digest(said), &input));
+        (
+            hkdf_expand(&prk, INFO_ONE_TIME_C2S),
+            hkdf_expand(&prk, INFO_ONE_TIME_S2C),
+        )
+    }
+
+    pub(crate) fn one_time_client(token: &str, secrets: &[u8; 64], said: &[u8]) -> Self {
+        let (c2s, s2c) = Self::one_time(token, secrets, said);
+        Self::from_keys(c2s, s2c, true)
+    }
+
+    pub(crate) fn one_time_server(token: &str, secrets: &[u8; 64], said: &[u8]) -> Self {
+        let (c2s, s2c) = Self::one_time(token, secrets, said);
+        Self::from_keys(s2c, c2s, true)
+    }
+
+    fn from_keys(send: [u8; KEY_LEN], receive: [u8; KEY_LEN], turns: bool) -> Self {
         Self {
-            send: ChaCha20Poly1305::new_from_slice(send_key).expect("32 byte key"),
-            receive: ChaCha20Poly1305::new_from_slice(receive_key).expect("32 byte key"),
-            send_counter: 0,
-            receive_counter: 0,
+            sealer: Sealer(Direction::new(send, turns)),
+            opener: Opener(Direction::new(receive, turns)),
         }
     }
 
-    fn nonce_bytes(counter: u64) -> [u8; 12] {
-        let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&counter.to_be_bytes());
-        nonce
+    /// Seal one frame to the other side.
+    pub fn seal(&mut self, frame: &Frame) -> Result<Vec<u8>, CryptoError> {
+        self.sealer.seal(frame)
     }
 
+    /// Open one sealed frame from its wire bytes.
+    pub fn open(&mut self, bytes: &[u8]) -> Result<Frame, CryptoError> {
+        self.opener.open(bytes)
+    }
+
+    /// The two directions, for a side that sends and receives in different tasks.
+    /// There is never a second copy of a key.
+    #[must_use]
+    pub fn split(self) -> (Sealer, Opener) {
+        (self.sealer, self.opener)
+    }
+}
+
+/// The sending half of a session.
+pub struct Sealer(Direction);
+
+impl Sealer {
     /// Seal one frame: the payload is encrypted and the header is authenticated.
     /// It is encrypted straight into the message, without a copy on the way.
     pub fn seal(&mut self, frame: &Frame) -> Result<Vec<u8>, CryptoError> {
@@ -121,22 +204,25 @@ impl SessionCipher {
             return Err(FrameError::PayloadTooLarge(len).into());
         }
         let mut out = frame.start(len + TAG_LEN)?;
-        let nonce = Self::nonce_bytes(self.send_counter);
+        let nonce = nonce_bytes(self.0.counter);
         let (header, body) = out.split_at_mut(HEADER_LEN);
         let (text, rest) = body.split_at_mut(len);
         let buffer = InOutBuf::new(&frame.payload, text).map_err(|_| CryptoError::Rejected)?;
         let tag = self
-            .send
+            .0
+            .cipher
             .encrypt_inout_detached(&nonce.into(), header, buffer)
             .map_err(|_| CryptoError::Rejected)?;
         rest[..TAG_LEN].copy_from_slice(&tag);
-        self.send_counter = self
-            .send_counter
-            .checked_add(1)
-            .ok_or(CryptoError::CounterOverflow)?;
+        self.0.advance()?;
         Ok(out)
     }
+}
 
+/// The receiving half of a session.
+pub struct Opener(Direction);
+
+impl Opener {
     /// Open one sealed frame from its wire bytes.
     pub fn open(&mut self, bytes: &[u8]) -> Result<Frame, CryptoError> {
         let wire = Wire::parse(bytes)?;
@@ -144,16 +230,14 @@ impl SessionCipher {
             .payload
             .split_last_chunk::<TAG_LEN>()
             .ok_or(CryptoError::Rejected)?;
-        let nonce = Self::nonce_bytes(self.receive_counter);
+        let nonce = nonce_bytes(self.0.counter);
         let mut payload = vec![0; text.len()];
         let buffer = InOutBuf::new(text, &mut payload).map_err(|_| CryptoError::Rejected)?;
-        self.receive
+        self.0
+            .cipher
             .decrypt_inout_detached(&nonce.into(), &bytes[..HEADER_LEN], buffer, tag.into())
             .map_err(|_| CryptoError::Rejected)?;
-        self.receive_counter = self
-            .receive_counter
-            .checked_add(1)
-            .ok_or(CryptoError::CounterOverflow)?;
+        self.0.advance()?;
         Ok(wire.with_payload(payload))
     }
 }
@@ -164,6 +248,28 @@ mod tests {
     use crate::frame::FrameKind;
 
     const NONCE: [u8; 32] = [7u8; 32];
+
+    /// The client and the relay have to turn their keys after the same frame, and an
+    /// old key must be of no use afterwards.
+    #[test]
+    fn one_time_keys_are_turned_forward() {
+        let mut client = SessionCipher::one_time_client("tok", &[1; 64], b"said");
+        let mut relay = SessionCipher::one_time_server("tok", &[1; 64], b"said");
+        let first = client.sealer.0.key.clone().expect("kept to be turned");
+        for number in 0..=2 * TURN_EVERY {
+            let frame = Frame::new(FrameKind::Data, 1, number.to_be_bytes().to_vec());
+            let sealed = client.seal(&frame).unwrap();
+            assert_eq!(relay.open(&sealed).unwrap().payload, frame.payload);
+        }
+        assert_ne!(client.sealer.0.key, Some(first.clone()));
+        let mut stale = Direction::new(*first, true);
+        stale.counter = client.sealer.0.counter;
+        let sealed = client
+            .seal(&Frame::new(FrameKind::Data, 1, vec![5; 20]))
+            .unwrap();
+        relay.opener.0 = stale;
+        assert!(relay.open(&sealed).is_err());
+    }
 
     #[test]
     fn client_and_server_round_trip_data_and_empty_frames() {
