@@ -37,6 +37,8 @@ Görünen sayfası aynı 30 saniyeyi aynı ölçekle iki yanda çizer. Sol yan b
 
 Harita sayfasında solda programlar, sağda bütün dünya durur. Her programın bir rengi vardır; çizgisi sunucudan bağlandığı yere gider ve yalnız veri akarken ışık taşır. Küre bağlantıların olduğu yana kendi döner; elle çevrilince kullanıcıya bırakır. Gündüz yüzü ve bulutlar ilk sayfadakinden koyudur, çünkü burada çizgiler ve adlar okunmalıdır. Yeri bilinmeyen ya da sınamadan geçmeyen bağlantı küreye konmaz, listede yazılır (ADR-0018).
 
+Sunucunun aylık kotası ilk sayfada yüzde ve miktar olarak, Etkinlik sayfasında çubukla durur. Çubuk %80'den sonra sarı, %95'ten sonra kırmızıdır; o zaman ilk sayfada bir satır ve saatin yanında bir bildirim de çıkar (ADR-0020).
+
 Sunucu bilgileri ve ekranın açılamadığı durum için sade Win32 penceresi durur; renkleri `ui.rs` içindedir.
 
 ## 6. Hareket

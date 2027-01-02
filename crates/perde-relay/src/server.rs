@@ -3,6 +3,7 @@
 use crate::auth;
 use crate::places::{DEFAULT_PATH, Places};
 use crate::relay;
+use crate::usage::{self, Usage};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -16,7 +17,9 @@ use perde_core::exchange;
 use perde_core::frame::{Frame, FrameKind, HEADER_LEN, parse_open_payload};
 use perde_core::mould::{self, Mould, Word};
 use perde_core::origin::Origin;
-use perde_core::{FEATURES, HANDSHAKE_VERSION, MAX_PADDING, MAX_PAYLOAD, PROTOCOL_VERSION, flow};
+use perde_core::{
+    FEATURES, HANDSHAKE_VERSION, MAX_PADDING, MAX_PAYLOAD, PROTOCOL_VERSION, USAGE_HOST, flow,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -112,6 +115,7 @@ pub struct AppState {
     config: Arc<RelayConfig>,
     version: Arc<str>,
     pub places: Arc<Places>,
+    pub usage: Arc<Usage>,
 }
 
 impl AppState {
@@ -119,10 +123,15 @@ impl AppState {
     #[must_use]
     pub fn new(config: RelayConfig) -> Self {
         let places = std::env::var_os("PERDE_PLACES").unwrap_or_else(|| DEFAULT_PATH.into());
+        let usage = std::env::var_os("PERDE_USAGE").unwrap_or_else(|| usage::DEFAULT_PATH.into());
+        let quota = std::env::var("PERDE_MONTHLY_QUOTA_GB")
+            .ok()
+            .and_then(|gigabytes| gigabytes.trim().parse().ok());
         Self {
             config: Arc::new(config),
             version: Arc::from(env!("CARGO_PKG_VERSION")),
             places: Arc::new(Places::new(places.into())),
+            usage: Arc::new(Usage::new(usage.into(), quota)),
         }
     }
 }
@@ -486,8 +495,33 @@ async fn connect_target(
     Ok((stream, asked.elapsed()))
 }
 
+/// Answers like a target would: an older relay refuses the name, and nothing breaks.
+async fn tell_usage(id: u32, usage: &Usage, out: &Out) {
+    let Some(answer) = usage.answer() else {
+        let reason = b"not counted yet".to_vec();
+        let _ = out
+            .urgent
+            .send(Frame::new(FrameKind::OpenError, id, reason))
+            .await;
+        return;
+    };
+    let _ = out
+        .urgent
+        .send(Frame::new(FrameKind::OpenOk, id, vec![]))
+        .await;
+    for frame in [
+        Frame::new(FrameKind::Data, id, answer),
+        Frame::new(FrameKind::Close, id, vec![]),
+    ] {
+        let _ = out.bulk.send(frame).await;
+    }
+}
+
 async fn run_stream(open: Frame, state: AppState, mut input: mpsc::Receiver<Vec<u8>>, out: Out) {
     let id = open.stream_id;
+    if parse_open_payload(&open.payload).is_ok_and(|(host, _)| host == USAGE_HOST) {
+        return tell_usage(id, &state.usage, &out).await;
+    }
     let dial = tokio::time::timeout(
         Duration::from_secs(10),
         connect_target(&open.payload, &state.config),

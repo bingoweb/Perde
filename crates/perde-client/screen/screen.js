@@ -134,6 +134,7 @@ function fact(label) {
 }
 const placeFact = fact(TEXT.place);
 const sinceFact = fact(TEXT.since);
+const quotaFact = fact(TEXT.quota.short);
 
 function drawFacts() {
   const { state, since, now } = live;
@@ -143,6 +144,37 @@ function drawFacts() {
   sinceFact.row.hidden = state !== 'on' || !since;
   const seconds = since ? now - since : 0;
   setText(sinceFact.value, seconds < 60 ? TEXT.underMinute : duration(seconds));
+}
+
+/** Bytes as a contract counts them: 1 TB is a thousand GB. */
+function volume(bytes) {
+  const [value, unit] = bytes < 1e12 ? [bytes / 1e9, 'GB'] : [bytes / 1e12, 'TB'];
+  return `${value.toLocaleString('tr-TR', { maximumFractionDigits: unit === 'GB' ? 1 : 2 })} ${unit}`;
+}
+
+/** What the server has moved this month; it counts, and nothing is known without it. */
+function drawQuota() {
+  const [month, used, quota] = live.quota ?? [];
+  const share = quota ? (used / quota) * 100 : null;
+  // Rounded down: 80 stands there only when 80 are reached.
+  const digits = share < 10 ? 1 : 0;
+  const percent = share === null ? '' : TEXT.quota.percent(number(Math.floor(share * 10 ** digits) / 10 ** digits, digits));
+  $('quota').hidden = !month;
+  quotaFact.row.hidden = !percent;
+  quotaFact.value.replaceChildren(percent, ' ', make('small', '', month ? volume(used) : ''));
+  setText($('notice'), share >= 80 ? TEXT.quota.notice(percent, share >= 100) : '');
+  if (!month) return;
+  const name = new Date(`${month}-15T12:00:00Z`).toLocaleDateString('tr-TR', { month: 'long' });
+  const box = $('quota');
+  box.className = share >= 95 ? 'full' : share >= 80 ? 'high' : '';
+  setText(box.querySelector('h2'), TEXT.quota.title(name));
+  setText(box.querySelector('b'), percent);
+  box.querySelector('p').replaceChildren(volume(used), ...(quota ? [make('small', '', ` / ${volume(quota)}`)] : []));
+  const gauge = box.querySelector('.gauge');
+  gauge.hidden = !quota;
+  gauge.setAttribute('aria-label', percent);
+  gauge.firstElementChild.style.width = `${Math.min(100, share ?? 0)}%`;
+  setText(box.querySelector(':scope > small'), TEXT.quota.meaning(quota ? volume(Math.max(0, quota - used)) : ''));
 }
 
 // ---- Speed: drawn once a second, then moved on until the next second
@@ -435,6 +467,7 @@ function takeLive(message) {
   earth?.setFlow(message.speed[0] + message.speed[1]);
   if (document.hidden) return;
   drawFacts();
+  drawQuota();
   drawToday();
   drawDay();
   if (fresh) {

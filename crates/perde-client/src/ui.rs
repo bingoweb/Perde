@@ -839,6 +839,11 @@ mod platform {
             let look = ui.polls.is_multiple_of(LOOK_EVERY);
             if look || changed {
                 ui.app.observe(crate::history::unix_now());
+                if let Some(percent) = ui.app.quota_warning()
+                    && let Some(tray) = &ui.tray
+                {
+                    tray.notify(text::QUOTA_TITLE, &text::quota_notice(percent));
+                }
             }
             if ui.polls.is_multiple_of(SAVE_EVERY) {
                 ui.app.save_history();

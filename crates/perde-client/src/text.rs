@@ -6,6 +6,19 @@ pub const APP_NAME: &str = perde_core::APP_NAME;
 /// Windows itself and its services, in the list of programs.
 pub const WINDOWS: &str = "Windows";
 
+/// Title of the notice about the quota of the server.
+pub const QUOTA_TITLE: &str = "Sunucu kotası azalıyor";
+
+/// What the notice says.
+#[must_use]
+pub fn quota_notice(percent: u64) -> String {
+    if percent >= 100 {
+        "Sunucunun aylık kotası doldu. İnternetin ay sonuna kadar yavaşlayabilir.".to_owned()
+    } else {
+        format!("Sunucunun aylık kotasının %{percent} kadarı kullanıldı.")
+    }
+}
+
 /// Status shown while the tunnel is not connected.
 pub const STATUS_DISCONNECTED: &str = "Bağlı değil";
 

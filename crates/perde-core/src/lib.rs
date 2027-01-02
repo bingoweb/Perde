@@ -23,6 +23,10 @@ pub const HANDSHAKE_VERSION: u8 = 2;
 /// the client from this byte, the relay from the client's first Report.
 pub const FEATURES: u8 = 1;
 
+/// Opening this name asks the relay how much of its monthly quota is used. It is no
+/// name of the internet (RFC 2606).
+pub const USAGE_HOST: &str = "usage.perde.invalid";
+
 /// Default tunnel endpoint used by the client until the user changes it.
 pub const DEFAULT_SERVER_URL: &str = "wss://perde.taylansoylu.tech/tunnel";
 

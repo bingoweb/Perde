@@ -16,6 +16,8 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadOnlyPaths=/etc/perde
+# The usage of the month.
+ReadWritePaths=/var/lib/perde
 # The relay only needs sockets: no capabilities, devices or kernel settings, and
 # a fault in it may not use up the memory the other services of the machine need.
 CapabilityBoundingSet=

@@ -10,6 +10,7 @@ use crate::history::{self, History, Totals};
 use crate::killswitch::{self, KillSwitch};
 use crate::map::Map;
 use crate::model::{ConnectionState, Event, Model};
+use crate::quota::Quota;
 use crate::sides::{Inside, Look};
 use crate::standby::{self, Standby};
 use crate::tunnel::{Tunnel, TunnelError};
@@ -161,6 +162,7 @@ pub struct App {
     /// Set by the update check once a newer release is downloaded.
     update_staged: Arc<AtomicBool>,
     history: History,
+    quota: Quota,
     /// Connections made so far: tells their counters apart.
     links: u64,
     /// A release that did not start is not tried again by this process.
@@ -203,6 +205,7 @@ impl App {
             inside: Arc::default(),
             look: None,
             map: None,
+            quota: Quota::default(),
             update_staged: Arc::default(),
             history: history::load(
                 &history::path(),
@@ -230,6 +233,7 @@ impl App {
         }
         if reconnect {
             // The connection stays wanted: block first, then drop the old tunnel.
+            self.quota.forget();
             self.model.apply(Event::DisconnectRequested);
             self.connect();
         } else {
@@ -297,6 +301,22 @@ impl App {
             link,
             totals.unwrap_or_default(),
         );
+        if self.model.state().is_connected()
+            && let (Some(tunnel), Some(runtime)) = (&self.tunnel, &self.runtime)
+        {
+            self.quota.ask(now, tunnel, runtime.handle());
+        }
+    }
+
+    /// What the server has used of its month.
+    #[must_use]
+    pub fn quota(&self) -> &Quota {
+        &self.quota
+    }
+
+    /// The percentage of the quota to warn about, once for each limit.
+    pub fn quota_warning(&mut self) -> Option<u64> {
+        self.quota.warning()
     }
 
     pub fn save_history(&self) {

@@ -8,8 +8,8 @@ mod platform {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-        Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON,
@@ -110,6 +110,26 @@ mod platform {
                 return;
             }
             let nid = self.notify_data(tooltip);
+            unsafe {
+                Shell_NotifyIconW(NIM_MODIFY, &raw const nid);
+            }
+        }
+
+        /// Show a notice beside the clock.
+        pub fn notify(&self, title: &str, text: &str) {
+            if !self.added {
+                return;
+            }
+            let mut nid = self.notify_data("");
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_WARNING;
+            // The last unit stays the zero at the end.
+            for (slot, unit) in nid.szInfoTitle[..63].iter_mut().zip(title.encode_utf16()) {
+                *slot = unit;
+            }
+            for (slot, unit) in nid.szInfo[..255].iter_mut().zip(text.encode_utf16()) {
+                *slot = unit;
+            }
             unsafe {
                 Shell_NotifyIconW(NIM_MODIFY, &raw const nid);
             }

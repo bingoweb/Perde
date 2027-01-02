@@ -20,6 +20,7 @@
         <h1 aria-live="polite"></h1>
         <p id="meaning"></p>
         <p id="problem" role="status"></p>
+        <p id="notice" role="status"></p>
         <button id="power"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v8M6.600 6.600a7.600 7.600 0 1 0 10.800 0"/></svg><span></span></button>
         <dl id="facts"></dl>
       </div>
@@ -69,6 +70,12 @@
   <section id="activity" hidden>
     <h1></h1>
     <div id="week"><div><h2></h2><div class="bars"></div></div><div><h2></h2><div class="bars"></div></div></div>
+    <div id="quota" hidden>
+      <div class="top"><h2></h2><b></b></div>
+      <p></p>
+      <div class="gauge" role="img"><i></i></div>
+      <small></small>
+    </div>
     <h2 id="eventsTitle"></h2>
     <ul id="events"></ul>
   </section>

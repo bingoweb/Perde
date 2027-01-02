@@ -77,6 +77,13 @@ export const TEXT = {
     back: (note) => `Bağlantı ${duration(Number(note))} sonra geri geldi.`,
     updated: (note) => `Perde ${note} sürümüne güncellendi.`,
   },
+  quota: {
+    short: 'Sunucu kotası',
+    title: (month) => `Sunucunun ${month} kotası`,
+    percent: (share) => `%${share}`,
+    meaning: (left) => `${left ? `Kalan ${left}. ` : ''}Sunucunun ağ kartından sayılır: gelen ve giden bütün trafik, öteki hizmetler dahil.`,
+    notice: (percent, full) => (full ? 'Sunucunun aylık kotası doldu. İnternetin ay sonuna kadar yavaşlayabilir.' : `Sunucunun aylık kotasının ${percent} kadarı kullanıldı.`),
+  },
   settings: 'Ayarlar',
   kill: ['Bağlantı koparsa interneti durdur', 'Koruma geri gelene kadar hiçbir şey açıkta gönderilmez.'],
   shape: ['Trafiğin izini gizle', 'Şifreli trafiğin boyundan ve zamanından hangi siteye girdiğini tahmin etmeyi zorlaştırır. Yaklaşık beş kat internet harcar, büyük sayfaları biraz geciktirir. Kotalı bağlantıda açma.'],

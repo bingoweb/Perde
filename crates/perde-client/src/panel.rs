@@ -65,6 +65,7 @@ pub fn live(app: &App) -> String {
     message["kill"] = json!(app.config().kill_switch);
     message["auto"] = json!(app.config().auto_start);
     message["shape"] = json!(app.config().shape);
+    message["quota"] = app.quota().message();
     message.to_string()
 }
 

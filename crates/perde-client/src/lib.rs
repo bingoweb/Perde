@@ -15,6 +15,7 @@ pub mod model;
 pub mod panel;
 pub mod paths;
 pub mod programs;
+pub mod quota;
 pub mod screen;
 pub mod sides;
 pub mod speed;

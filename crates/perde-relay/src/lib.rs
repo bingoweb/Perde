@@ -4,6 +4,7 @@ pub mod auth;
 pub mod places;
 pub mod relay;
 pub mod server;
+pub mod usage;
 
 pub use server::{AppState, RelayConfig, router};
 

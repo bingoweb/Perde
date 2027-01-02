@@ -62,6 +62,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.23 — 0.1.26: canlı program haritası (ADR-0018)
 - [x] [C] 2.24 — 0.1.27: güncellenemeyecek kadar büyük program küçültüldü
 - [x] [C] 2.25 — 0.1.28: trafiğin boyu ve zamanı istenirse kalıba dökülür (ADR-0019)
+- [x] [C] 2.26 — 0.1.29: sunucunun aylık kotası ekranda (ADR-0020)
 
 ## User queue
 
@@ -77,6 +78,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-02 — Claude, 2.26 (0.1.29, user: show the quota of the server with real data, as percentage and amount): the relay adds up the counters of the network card for the month (`usage.rs`) and answers when a client opens `usage.perde.invalid`; an older relay refuses that name. Compared with the panel of the provider, which counts in and out together. `quota.rs` asks every minute and warns at 80, 95 and 100 %. ADR-0019 got the result measured with the installed 0.1.28: 99 % to 22 %.
 - 2027-01-02 — Claude, 2.25 (0.1.28, user: a shield against traffic analysis, only if a measurement shows that it works): 400 page loads of 20 sites were captured on the PC (sizes and times only); two models name the site in 98 % of them. `perde-core/mould.rs` sends equal amounts every 20 ms in waves of fixed length; the same captures run through that code leave 22–24 % (chance is 5 %) for 4.8 times the data and 0.3 s on average. Off by default, switch in the settings. The map turns with the shared clock too, so it costs less behind other windows.
 - 2027-01-02 — Claude, 2.24 (0.1.27): 0.1.26 was 12.6 MB and no installed Perde could fetch it (ureq stops at 10 MiB; `state/update-error.txt` said so). The pictures of the screen are WebP now (the one of the first page lossless), the program is below the limit again, the client fetches up to 64 MiB, and the release stops when the program is larger than older versions can fetch.
 - 2027-01-02 — Claude, 2.23 (0.1.26, user: live map of programs): the relay measures how long a target takes to answer and looks it up in its own copy of DB-IP City Lite (`places.rs`, renewed monthly by `perde-places.timer`); both travel in the OpenOk payload, which older clients ignore (`perde-core/origin.rs`). The client names the program from the connection table of Windows (`programs.rs`), drops every place that is too far for its answer (`map.rs`) and shows the rest on a fifth page (`screen/map.js`). `screen/globe.js` holds what both globes share; the first page is pixel for pixel the same as before.

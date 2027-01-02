@@ -28,6 +28,10 @@ Rastgele seçen biri %5 tutturur. Son satır, kayıtların yazılan kodun kendis
 - Özellik Ayarlar'da bir anahtardır ve kapalı gelir, çünkü veri harcar: sayfa açarken yaklaşık beş kat, boştayken saatte yaklaşık 250 MB.
 - İstek ve yanıt Pad çerçevesinin içinde gider. 0.1.27 ve öncesi bunları yok sayar; öyle bir sunucuda hiçbir şey değişmez.
 
+## Kurulu sürümle ölçüm (0.1.28)
+
+Aynı 20 site, sayfalar arasında 20 saniye arayla 10'ar kez açıldı: doğru tahmin %99'dan %22'ye indi. Ara verilmeden açılan sayfalarda %6 oldu, çünkü dalga hiç bitmedi. Sayfalar ortanca 0,3, ortalama 0,5 saniye geç yüklendi; en ağır sayfalarda fark 1 saniyeyi geçti.
+
 ## Sonuçlar
 
 - Sınır: Tahmin zorlaşır, olanaksızlaşmaz. Çok büyük sayfalar küçüklerden ayırt edilebilir.

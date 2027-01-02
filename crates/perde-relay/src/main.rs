@@ -22,6 +22,7 @@ async fn main() {
     };
     let state = AppState::new(config);
     tokio::spawn(Arc::clone(&state.places).keep());
+    tokio::spawn(Arc::clone(&state.usage).keep());
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };

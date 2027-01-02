@@ -621,3 +621,15 @@ async fn installed_service_carries_a_page_and_a_name() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_usage_is_told_like_a_target_would() {
+    let relay = start_relay("tok", vec![80], false, "127.0.0.1:1".parse().unwrap()).await;
+    let mut client = authenticated(relay, "tok").await;
+    let open = Frame::new(FrameKind::Open, 5, open_payload(perde_core::USAGE_HOST, 1));
+    client.send(&open).await;
+    // This relay counts nothing: its main program does not run here.
+    let answer = client.recv().await;
+    assert_eq!((answer.kind, answer.stream_id), (FrameKind::OpenError, 5));
+    assert_eq!(answer.payload, b"not counted yet");
+}
