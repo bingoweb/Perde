@@ -290,11 +290,11 @@ function createWorld({ stage, still, server, home }) {
   );
 
   const picture = pictures(ground);
-  Promise.all([picture('world.jpg'), picture('world.png')]).then(([day, maps]) => {
-    day.wrapS = THREE.RepeatWrapping;
-    maps.wrapS = THREE.RepeatWrapping;
-    uniforms.day.value = day;
-    uniforms.maps.value = maps;
+  Promise.all([picture('world.webp'), picture('ground.webp'), picture('lights.webp', THREE.RedFormat)]).then(([day, maps, lights]) => {
+    for (const [name, texture] of Object.entries({ day, maps, lights })) {
+      texture.wrapS = THREE.RepeatWrapping;
+      uniforms[name].value = texture;
+    }
     redraw();
     stage.classList.remove('loading');
   });

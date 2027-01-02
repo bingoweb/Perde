@@ -107,6 +107,10 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/perde-client.exe dist/perde-client.exe
+          # A Perde up to 0.1.26 fetches no larger file: it would never be updated again.
+          SIZE=$(stat -c %s dist/perde-client.exe)
+          echo "perde-client.exe: $SIZE bytes"
+          [ "$SIZE" -le 10485760 ] || { echo "too large for the update of older versions"; exit 1; }
           cp crates/perde-client/resources/windivert/WinDivert.dll dist/WinDivert.dll
           cp crates/perde-client/resources/windivert/WinDivert64.sys dist/WinDivert64.sys
       - name: Install Inno Setup

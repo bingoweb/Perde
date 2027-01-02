@@ -60,6 +60,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 - [x] [C] 2.21 — 0.1.24: sağlayıcının gözünden sayfası, tek kullanımlık anahtarın sunucu yanı (ADR-0016, ADR-0017)
 - [x] [C] 2.22 — 0.1.25: tek kullanımlık anahtarın istemci yanı
 - [x] [C] 2.23 — 0.1.26: canlı program haritası (ADR-0018)
+- [x] [C] 2.24 — 0.1.27: güncellenemeyecek kadar büyük program küçültüldü
 
 ## User queue
 
@@ -75,6 +76,7 @@ Legend: `[ ]` todo · `[x]` done · `[~]` done but waiting for evidence (`[~] vi
 
 ## Log
 
+- 2027-01-02 — Claude, 2.24 (0.1.27): 0.1.26 was 12.6 MB and no installed Perde could fetch it (ureq stops at 10 MiB; `state/update-error.txt` said so). The pictures of the screen are WebP now (the one of the first page lossless), the program is below the limit again, the client fetches up to 64 MiB, and the release stops when the program is larger than older versions can fetch.
 - 2027-01-02 — Claude, 2.23 (0.1.26, user: live map of programs): the relay measures how long a target takes to answer and looks it up in its own copy of DB-IP City Lite (`places.rs`, renewed monthly by `perde-places.timer`); both travel in the OpenOk payload, which older clients ignore (`perde-core/origin.rs`). The client names the program from the connection table of Windows (`programs.rs`), drops every place that is too far for its answer (`map.rs`) and shows the rest on a fifth page (`screen/map.js`). `screen/globe.js` holds what both globes share; the first page is pixel for pixel the same as before.
 - 2027-01-02 — Claude, 2.22 (0.1.25): the client offers one-time keys and accepts no relay without them. Tried against the live relay (0.1.24) from a separate copy: 6 of 6 connections, handshake 270–356 ms as before, 5,520 DNS queries over one session (both directions past the turn of the keys), wrong token refused. `screen.rs` compiles on Linux again so that the `modern` job can scan it; it had failed for 0.1.24. The new page on the PC: no name and one address outside, ten sites inside.
 - 2027-01-02 — Claude, 2.21 (0.1.24, user: impressive niche features, choice and quality left to Claude; no local mode without the VPS): `exchange.rs` (X25519 + ML-KEM-768, both shares proven with the token, keys turned forward every 4096 frames); the relay takes it from a client whose Auth has that length and keeps serving older ones. The client follows in 2.22 after a trial against the live relay. `sides.rs`: two sniffing WinDivert handles around Perde's own, names and addresses readable outside next to the bytes of each site inside. Tried on the PC beside the installed Perde: three sites and a download showed no name and only the tunnel's address (and one 28-byte cFosSpeed packet); 156 ms of CPU in 15 s.

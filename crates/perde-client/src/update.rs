@@ -125,6 +125,10 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, UpdateError> {
     Ok(Manifest { version, files })
 }
 
+/// Largest file that is fetched. The library stops at 10 MiB by itself, which kept
+/// every Perde up to 0.1.26 from fetching a larger one.
+const MAX_DOWNLOAD: u64 = 64 * 1024 * 1024;
+
 fn http_get(url: &str) -> Result<Vec<u8>, UpdateError> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
@@ -136,6 +140,8 @@ fn http_get(url: &str) -> Result<Vec<u8>, UpdateError> {
         .map_err(|err| format!("GET {url}: {err}"))?;
     response
         .body_mut()
+        .with_config()
+        .limit(MAX_DOWNLOAD)
         .read_to_vec()
         .map_err(|err| format!("read {url}: {err}"))
 }

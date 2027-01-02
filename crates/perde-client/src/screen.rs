@@ -41,10 +41,11 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "three.module.min.js" => file!("three.module.min.js", "text/javascript; charset=utf-8"),
         "borders.bin" => file!("borders.bin", "application/octet-stream"),
         "world.bin" => file!("world.bin", "application/octet-stream"),
-        "world.jpg" => file!("world.jpg", "image/jpeg"),
-        "world.png" => file!("world.png", "image/png"),
+        "world.webp" => file!("world.webp", "image/webp"),
+        "ground.webp" => file!("ground.webp", "image/webp"),
+        "lights.webp" => file!("lights.webp", "image/webp"),
         "day.jpg" => file!("day.jpg", "image/jpeg"),
-        "maps.png" => file!("maps.png", "image/png"),
+        "maps.webp" => file!("maps.webp", "image/webp"),
         "plex.woff2" => file!("plex.woff2", "font/woff2"),
         "plex-medium.woff2" => file!("plex-medium.woff2", "font/woff2"),
         "plex-condensed.woff2" => file!("plex-condensed.woff2", "font/woff2"),
@@ -845,7 +846,7 @@ mod tests {
             for part in all.split(quote).skip(1) {
                 let name = part.split(['"', '\'', ')', '?']).next().unwrap_or("");
                 let name = name.trim_start_matches(['`', '.', '/']);
-                let file = [".js", ".css", ".jpg", ".png", ".bin", ".woff2"]
+                let file = [".js", ".css", ".jpg", ".png", ".webp", ".bin", ".woff2"]
                     .iter()
                     .any(|end| name.ends_with(end));
                 if file && name != "clouds.jpg" {

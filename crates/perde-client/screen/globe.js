@@ -35,6 +35,9 @@ const EARTH_VERTEX = `
 
 const EARTH_FRAGMENT = `
   uniform sampler2D day, maps, clouds;
+  #ifdef WORLD
+  uniform sampler2D lights; // finer than the rest, and in a picture of its own
+  #endif
   uniform vec3 sun, moon;
   uniform float cloudy;
   varying vec3 spot, eye;
@@ -47,7 +50,7 @@ const EARTH_FRAGMENT = `
     // Counted on past the far side: a jump in it would show as a line over the sea.
     float lon = turn * 360. - 90.;
     vec2 q = vec2((lon + 180.) / 360., (lat + 90.) / 180.);
-    vec2 e = vec2(1. / 4096., 1. / 2048.) * 1.2;
+    vec2 e = vec2(1. / 2048., 1. / 1024.) * 1.2;
     #else
     float lon = degrees(atan(n.x, n.z));
     // The pictures show 90 W to 130 E and 25 S to 90 N; the clouds the whole earth.
@@ -57,6 +60,9 @@ const EARTH_FRAGMENT = `
     vec2 w = vec2((lon + 180.) / 360., (lat + 90.) / 180.);
     vec3 east = normalize(vec3(n.z, 0., -n.x)), north = cross(n, east);
     vec3 map = texture2D(maps, q).rgb;
+    #ifdef WORLD
+    map.r = texture2D(lights, q).r;
+    #endif
     float dx = texture2D(maps, q + vec2(e.x, 0.)).b - texture2D(maps, q - vec2(e.x, 0.)).b;
     float dy = texture2D(maps, q + vec2(0., e.y)).b - texture2D(maps, q - vec2(0., e.y)).b;
     float water = smoothstep(.35, .75, map.g);
@@ -148,6 +154,7 @@ export function createGround(world = false) {
   const uniforms = {
     day: { value: nothing },
     maps: { value: nothing },
+    lights: { value: nothing },
     clouds: { value: nothing },
     sun: { value: new THREE.Vector3() },
     moon: { value: point(58, -28) },

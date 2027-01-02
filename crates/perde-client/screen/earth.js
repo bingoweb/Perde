@@ -214,7 +214,7 @@ export function createEarth({ earth, links, home, server, still, ready }) {
   // ---- Pictures
 
   const picture = pictures(ground);
-  Promise.all([picture('day.jpg'), picture('maps.png')]).then(([day, maps]) => {
+  Promise.all([picture('day.jpg'), picture('maps.webp')]).then(([day, maps]) => {
     uniforms.day.value = day;
     uniforms.maps.value = maps;
     redraw();
