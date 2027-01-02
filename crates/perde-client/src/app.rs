@@ -6,6 +6,7 @@ use crate::bridge::{self, PortMap};
 use crate::capture::{Capture, OwnLinks};
 use crate::config::Config;
 use crate::health::TrafficHealth;
+use crate::history::{self, History, Totals};
 use crate::killswitch::{self, KillSwitch};
 use crate::model::{ConnectionState, Event, Model};
 use crate::standby::{self, Standby};
@@ -153,6 +154,9 @@ pub struct App {
     traffic: Option<Traffic>,
     /// Set by the update check once a newer release is downloaded.
     update_staged: Arc<AtomicBool>,
+    history: History,
+    /// Connections made so far: tells their counters apart.
+    links: u64,
     /// A release that did not start is not tried again by this process.
     update_rejected: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -191,6 +195,12 @@ impl App {
             patience: standby::PATIENCE,
             traffic: None,
             update_staged: Arc::default(),
+            history: history::load(
+                &history::path(),
+                env!("CARGO_PKG_VERSION"),
+                history::unix_now(),
+            ),
+            links: 0,
             update_rejected: Arc::default(),
         }
     }
@@ -251,6 +261,60 @@ impl App {
             ConnectionState::Error => self.last_error.clone().unwrap_or_default(),
             ConnectionState::Disconnected | ConnectionState::Connecting => String::new(),
         }
+    }
+
+    #[must_use]
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Count what passed since the last look; called about once a second.
+    pub fn observe(&mut self, now: u64) {
+        let stats = self.tunnel.as_ref().map(|tunnel| tunnel.stats());
+        let blocked = self.traffic.as_ref().map(|t| t.health.blocked());
+        let totals = stats.map(|stats| Totals {
+            down: stats.received_bytes,
+            up: stats.payload_bytes.saturating_sub(stats.received_bytes),
+            blocked: blocked.unwrap_or_default(),
+        });
+        let link = if totals.is_some() { self.links } else { 0 };
+        self.history.tick(
+            now,
+            self.model.state(),
+            self.wants_connected,
+            link,
+            totals.unwrap_or_default(),
+        );
+    }
+
+    pub fn save_history(&self) {
+        history::save(&history::path(), &self.history);
+    }
+
+    /// True when the present attempt follows a failed one or a lost connection.
+    #[must_use]
+    pub fn trying_again(&self) -> bool {
+        self.wants_connected
+            && !self.model.state().is_connected()
+            && (self.failures > 0
+                || self.last_error.is_some()
+                || self.model.state() == ConnectionState::Error
+                || self.history.is_lost())
+    }
+
+    /// What the user should know besides the state; empty when all is well.
+    #[must_use]
+    pub fn problem(&self) -> String {
+        let policy = !self.kill_switch.verified() || killswitch::legacy_left();
+        if self.model.state().is_connected() && !policy {
+            return String::new();
+        }
+        self.detail_line()
+    }
+
+    #[must_use]
+    pub fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime.as_ref().map(|rt| rt.handle().clone())
     }
 
     #[must_use]
@@ -475,6 +539,7 @@ impl App {
         match self.start_traffic(Arc::clone(&tunnel)) {
             Ok(()) => {
                 self.tunnel = Some(tunnel);
+                self.links += 1;
                 self.connected_at = Some(Instant::now());
                 self.model.apply(Event::Connected);
                 self.sync_kill_switch();
@@ -820,7 +885,7 @@ mod tests {
     fn connection_errors_are_turkish_and_name_the_remedy() {
         assert_eq!(
             connect_error_text(&TunnelError::AuthFailed),
-            "Tünel anahtarı kabul edilmedi. Ayarlar'dan düzeltin."
+            "Tünel anahtarı kabul edilmedi. Ayarlar'dan düzelt."
         );
         assert_eq!(
             connect_error_text(&TunnelError::Unresolved),

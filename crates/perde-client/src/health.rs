@@ -21,6 +21,7 @@ pub struct TrafficHealth {
     dns_ok: AtomicU64,
     dns_errors: AtomicU64,
     dropped_dns: AtomicU64,
+    blocked: AtomicU64,
     consecutive_errors: AtomicU64,
     last_ok_unix_ms: AtomicU64,
     failed: AtomicBool,
@@ -80,6 +81,16 @@ impl TrafficHealth {
     pub fn record_dns_ok(&self) {
         self.dns_ok.fetch_add(1, Ordering::Relaxed);
         self.mark_ok();
+    }
+
+    /// The relay refused the name of a known tracker.
+    pub fn record_blocked(&self) {
+        self.blocked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn blocked(&self) -> u64 {
+        self.blocked.load(Ordering::Relaxed)
     }
 
     /// One DNS query failed upstream.

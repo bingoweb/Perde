@@ -13,6 +13,9 @@ pub struct Config {
     pub kill_switch: bool,
     /// Start Perde with Windows at logon (default on).
     pub auto_start: bool,
+    /// Places on the globe, for the eye only: `{"home": {"lat", "lon"}, "server":
+    /// {"name", "lat", "lon"}}`. Kept as written; the screen checks it.
+    pub places: serde_json::Value,
 }
 
 impl Default for Config {
@@ -22,6 +25,7 @@ impl Default for Config {
             token: String::new(),
             kill_switch: true,
             auto_start: true,
+            places: serde_json::Value::Null,
         }
     }
 }
@@ -183,7 +187,7 @@ fn behind_link(path: &Path) -> bool {
 }
 
 /// Replace a file in one step, so a crash never leaves half of it.
-fn write_whole(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_whole(path: &Path, text: &str) -> Result<(), String> {
     if behind_link(path) {
         return Err("the settings folder is a link".to_owned());
     }
@@ -220,6 +224,7 @@ fn parse(text: &str) -> Option<Config> {
         token,
         kill_switch,
         auto_start,
+        places: object.get("places").cloned().unwrap_or_default(),
     })
 }
 
@@ -228,12 +233,15 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "server_url": config.server_url,
         "token": config.token,
         "kill_switch": config.kill_switch,
         "auto_start": config.auto_start,
     });
+    if !config.places.is_null() {
+        body["places"] = config.places.clone();
+    }
     let pretty = serde_json::to_string_pretty(&body).map_err(|err| err.to_string())?;
     validate(&config.server_url, &config.token).map_err(|e| e.message().to_owned())?;
     write_whole(path, &pretty)
@@ -354,6 +362,7 @@ mod tests {
             token: "gizli-anahtar".to_owned(),
             kill_switch: false,
             auto_start: true,
+            places: serde_json::json!({"server": {"name": "Yer", "lat": 1.5, "lon": 2}}),
         };
         save_to(&path, &config).expect("save");
         assert_eq!(load_from(&path), config);

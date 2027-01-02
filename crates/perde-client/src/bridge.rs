@@ -339,6 +339,17 @@ pub fn rebind_answer(query: &[u8], answer: Vec<u8>) -> Vec<u8> {
     bound
 }
 
+/// The resolver marks a name on its blocklist by "no such name" without the
+/// "recursion available" bit. True for such an answer; the bit is put back, because
+/// Windows may take its absence for a resolver that does not do its work.
+pub fn unmark_blocked(answer: &mut [u8]) -> bool {
+    let blocked = answer.len() >= 12 && answer[2] & 0x80 != 0 && answer[3] & 0x8F == 3;
+    if blocked {
+        answer[3] |= 0x80;
+    }
+    blocked
+}
+
 /// Parse a captured outbound UDP DNS IPv4 packet into a DnsRequest.
 #[must_use]
 pub fn parse_dns_packet(packet: &[u8]) -> Option<DnsRequest> {
@@ -644,7 +655,10 @@ struct DnsDesk {
 
 impl DnsDesk {
     async fn reply(&self, request: &DnsRequest, answer: Vec<u8>) {
-        let answer = rebind_answer(&request.query, answer);
+        let mut answer = rebind_answer(&request.query, answer);
+        if unmark_blocked(&mut answer) {
+            self.health.record_blocked();
+        }
         if let Some(reply) = dns_injection(request, &answer) {
             let _ = self.tx.send(reply).await;
         }
@@ -924,6 +938,24 @@ mod tests {
         packet.extend_from_slice(&udp);
         packet.extend_from_slice(&query);
         packet
+    }
+
+    #[test]
+    fn only_names_on_the_blocklist_count_as_blocked() {
+        let header = |flags: [u8; 2]| {
+            let mut answer = vec![0u8; 12];
+            answer[2..4].copy_from_slice(&flags);
+            answer
+        };
+        let mut blocked = header([0x81, 0x03]);
+        assert!(unmark_blocked(&mut blocked));
+        assert_eq!(blocked[3], 0x83, "Windows sees an ordinary answer");
+        for flags in [[0x81, 0x83], [0x81, 0x80], [0x81, 0x02], [0x01, 0x03]] {
+            let mut answer = header(flags);
+            assert!(!unmark_blocked(&mut answer));
+            assert_eq!(answer, header(flags));
+        }
+        assert!(!unmark_blocked(&mut [0x81; 4]));
     }
 
     #[test]

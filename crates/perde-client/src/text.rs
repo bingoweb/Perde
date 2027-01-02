@@ -65,9 +65,9 @@ pub const ERROR_STARTUP: &str = "Otomatik başlatma ayarı uygulanamadı.";
 /// Shown when the program does not run from where it was installed.
 pub const ERROR_STARTUP_PORTABLE: &str = "Otomatik başlatma yalnız kurulu Perde'de açılabilir.";
 pub const ERROR_STARTUP_MOVED: &str =
-    "Perde bu klasörden kendiliğinden açılamaz. Güncel kurulum dosyasıyla Perde'yi yeniden kurun.";
+    "Perde bu klasörden kendiliğinden açılamaz. Güncel kurulum dosyasıyla Perde'yi yeniden kur.";
 pub const ERROR_ALREADY_RUNNING: &str =
-    "Perde açılamadı: başka bir kopyası yanıt vermiyor. Bilgisayarı yeniden başlatıp deneyin.";
+    "Perde açılamadı: başka bir kopyası yanıt vermiyor. Bilgisayarı yeniden başlatıp dene.";
 pub const ERROR_POLICY: &str = "Güvenlik duvarı ayarları doğrulanamadı.";
 pub const ERROR_CAPTURE: &str = "Trafik yakalama başlatılamadı.";
 /// The local bridge port could not be opened.
@@ -78,16 +78,21 @@ pub const ERROR_LOST: &str = "Bağlantı kesildi. Yeniden deneniyor.";
 /// Connected, but packets stopped moving.
 pub const ERROR_TRAFFIC: &str = "Trafik aktarımı durdu. Yeniden deneniyor.";
 /// The settings form was never filled in.
-pub const ERROR_CONFIG: &str = "Ayarlar'dan sunucu adresini ve anahtarı girin.";
+pub const ERROR_CONFIG: &str = "Ayarlar'dan sunucu adresini ve anahtarı gir.";
 /// The relay could not be reached at all.
-pub const ERROR_UNREACHABLE: &str = "Sunucuya ulaşılamadı. İnternetinizi denetleyin.";
+pub const ERROR_UNREACHABLE: &str = "Sunucuya ulaşılamadı. İnternetini denetle.";
 /// The encrypted connection was refused or tampered with.
 pub const ERROR_TLS: &str = "Sunucuyla güvenli bağlantı kurulamadı.";
 /// The relay refused the token.
-pub const ERROR_AUTH: &str = "Tünel anahtarı kabul edilmedi. Ayarlar'dan düzeltin.";
+pub const ERROR_AUTH: &str = "Tünel anahtarı kabul edilmedi. Ayarlar'dan düzelt.";
 /// The relay answered with something this version does not understand.
 pub const ERROR_PROTOCOL: &str = "Sunucudan beklenmeyen bir yanıt geldi.";
 pub const ERROR_UPDATE: &str = "Güncelleme uygulanamadı.";
+/// Asked by the program itself before a protection is switched off on the screen.
+pub const CONFIRM_KILL_SWITCH: &str =
+    "Bağlantı koparsa internet açık kalacak ve korunmayacak. Bu korumayı kapatmak istiyor musun?";
+pub const CONFIRM_AUTO_START: &str =
+    "Perde, Windows açılınca kendiliğinden başlamayacak. Kapatmak istiyor musun?";
 
 /// A short error line with the operating system's error code.
 #[must_use]

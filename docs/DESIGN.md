@@ -2,48 +2,49 @@
 
 > Ürünün görünüşü burada yazılır. Karar sahibi kullanıcıdır. Ajan bu belgede ya da kartında olmayan bir görsel öğeyi, metni ya da hareketi eklemez; eksik görürse öneri yazar.
 
+Renklerin, boyutların ve aralıkların kesin değerleri `crates/perde-client/screen/screen.css` içindedir; bu belge nedenlerini anlatır.
+
 ## 1. Genel görünüş
 
-Sade, koyu, abartısız bir Windows masaüstü aracı: sistem tepsisinde küçük bir simge ve tek bir sade pencere. Pencere yalnız durumu ve bağlan/kes düğmesini gösterir; süsleme, gradyan, gölge ya da animasyon yoktur.
+Koyu, sakin, ticari bir program ekranı. Sıradan bir kullanıcı ilk bakışta üç şeyi anlar: korunuyor mu, internette nerede görünüyor, ne kadar internet kullandı. Teknik sözcük ve benzetme (araba göstergesi gibi) yoktur. Tek gösterişli öğe dünyadır; kalanı düzdür, kart ve gölge kullanılmaz.
 
-## 2. Renkler
+## 2. Gerçek veri kuralı
 
-| Ad | Değer | Kullanım |
-|---|---|---|
-| Arka plan | `#121417` | Pencere zemini |
-| Yüzey | `#1B1E24` | Düğme zemini |
-| Kenarlık | `#2A2F38` | Düğme çerçevesi, ayırıcılar |
-| Metin | `#E8EAED` | Başlık ve ana metin |
-| Soluk metin | `#8B949E` | Durum açıklaması, ikincil yazı, "Bağlı değil" noktası |
-| Vurgu | `#3B82F6` | "Bağlan" düğmesi zemini |
-| Başarı | `#34D399` | "Bağlı" durum noktası |
-| Tehlike | `#F87171` | Hata durumu noktası ve metni |
+Ekrandaki her sayı ve her hareket gerçek bir ölçüme dayanır. Bilinmeyen değer uydurulmaz: "–" ya da "Kayıt yok" yazılır. Çizgideki ışıklar yalnız veri akarken hareket eder. "Sen" noktası yaklaşıktır.
 
-## 3. Yazı
+## 3. Renkler
 
-| Rol | Yazı tipi | Boyut | Ağırlık |
-|---|---|---|---|
-| Başlık ("Perde") | Segoe UI Variable Display (yoksa Segoe UI) | 22 px | 600 (yarı kalın) |
-| Durum metni | Segoe UI Variable Text (yoksa Segoe UI) | 14 px | 400 |
-| Düğme | Segoe UI Variable Text (yoksa Segoe UI) | 14 px | 600 |
+| Ad | Kullanım |
+|---|---|
+| Zemin `#080D14` | Pencere |
+| Yeşil `#3FDC9A` | Korunuyor |
+| Sarı `#FFBD5C` | Açılıyor |
+| Kırmızı `#FF6B63` | Koptu |
+| Gri `#9AA9B8` | Kapalı |
+| Mavi `#4C9DFF`, turkuaz `#35D0C4` | İndirme, yükleme |
 
-## 4. Yerleşim
+Durum hiçbir zaman yalnız renkle anlatılmaz; yanında yazı ve simge vardır.
 
-Pencere 380 × 230 px (istemci alanı), tek sütun, sol ve sağ kenar boşluğu 24 px:
-- Üstte 20 px boşluk, "Perde" başlığı.
-- Başlığın 32 px altında durum satırı: 8 px çaplı yuvarlak nokta + 8 px boşluk + durum metni ("Bağlı değil").
-- Altta 24 px boşluk ve 40 px yüksekliğinde, 8 px köşe yarıçaplı, pencere genişliğini dolduran "Bağlan" düğmesi; bağlantı istendiği sürece (bağlanırken, bağlıyken ve yeniden denerken) "Bağlantıyı kes" olur.
-- Pencere başlık çubuğu koyu temaya uyar (Windows 11 karanlık başlık çubuğu).
-- Kapatma düğmesi pencereyi kapatır, uygulama tepside kalır; çıkış tepsi menüsündedir.
+## 4. Yazı
 
-## 5. Hareket
+IBM Plex Sans, sayılarda IBM Plex Sans Condensed; dosyaları programın içindedir.
 
-Yok denecek kadar az: durum noktası ve metin anında değişir; hiçbir geçiş animasyonu yoktur.
+## 5. Yerleşim
 
-## 6. Görseller ve simgeler
+Solda üç sayfa: Koruma, Etkinlik, Ayarlar. Koruma sayfasında üstte durum ile dünya, altında hız grafiği ve bugünün toplamı, en altta son 24 saat. Pencere 1180 × 752 açılır, 460 × 560'a kadar küçülür; dar pencerede bölümler alt alta gelir. Kapatınca program tepside kalır.
 
-Tepsi simgesi 16×16 ve 32×32 px basit bir "perde" işareti: koyu zemin üzerinde iki dikey perde kanadı, vurgu rengi `#3B82F6`. F0'da sistem simgesi kullanılır; kart 1.5 kendi simgesini ekler. Başka ikon, resim ya da logo yoktur.
+Sunucu bilgileri ve ekranın açılamadığı durum için sade Win32 penceresi durur; renkleri `ui.rs` içindedir.
+
+## 6. Hareket
+
+Hareket yalnız bir şeyi anlatır: konumun çevresindeki nabız ekranın canlı olduğunu, çizgideki ışık verinin aktığını, kayan grafik zamanın geçtiğini. Windows'ta canlandırmalar kapalıysa hiçbiri çalışmaz.
+
+Pencere öndeyken bütün hareketler ekranın yenileme hızında akar; hafifletmek için akıcılıktan ödün verilmez. Pencere arkada kalınca nabız durur, çizgi ve grafik saniyede en çok 24 kez yenilenir. Küçültülünce hiçbir şey çizilmez.
 
 ## 7. Metin dili
 
-Sade, kısa, günlük dil: "Bağlı değil", "Bağlan", "Bağlantıyı kes", "Ayarlar", "Çıkış". Hata metinleri ne olduğunu ve ne yapılacağını tek cümlede söyler; teknik terim ya da yığın izi görünmez. Yalnız sürücü ve yerel köprü hatasında, nedeni bulunabilsin diye Windows hata kodu parantez içinde yazılır. Bütün metinler `crates/perde-client/src/text.rs` içindedir.
+Sade, kısa, "sen" diliyle. Hata metni ne olduğunu ve ne yapılacağını tek cümlede söyler. Ekranın metinleri `screen/texts.js`, ötekiler `src/text.rs` içindedir.
+
+## 8. Kaynaklar
+
+Dünya ve gece ışıkları NASA, sınırlar Natural Earth, bulutlar EUMETSAT verisinden. Atıflar Ayarlar sayfasındadır; lisanslar `screen/LICENSES.txt` içindedir.

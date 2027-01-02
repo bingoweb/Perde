@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Perde</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="screen.css">
+</head>
+<body data-state="wait" class="loading">
+<nav id="nav"></nav>
+<main>
+  <section id="protection">
+    <div id="stage">
+      <canvas id="earth" aria-hidden="true"></canvas>
+      <canvas id="links" aria-hidden="true"></canvas>
+      <div class="place" id="home" hidden><i></i><span></span></div>
+      <div class="place" id="server" hidden><span></span></div>
+      <div id="headline">
+        <svg id="shield" width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8l7.5 2.700v5.800c0 4.700-3.200 8-7.500 9.900-4.300-1.900-7.500-5.200-7.500-9.900V5.500z"/><path id="mark"/></svg>
+        <h1 aria-live="polite"></h1>
+        <p id="meaning"></p>
+        <p id="problem" role="status"></p>
+        <button id="power"><svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v8M6.600 6.600a7.600 7.600 0 1 0 10.800 0"/></svg><span></span></button>
+        <dl id="facts"></dl>
+      </div>
+    </div>
+    <div class="panel" id="speed">
+      <div class="top"><h2></h2><dl id="now"></dl></div>
+      <div id="chart" role="img"><div id="scale"></div><div id="window"><canvas></canvas></div><i class="dot down"></i><i class="dot up"></i></div>
+      <div id="span"><span></span><span></span></div>
+    </div>
+    <div class="panel" id="today"><h2></h2><ul></ul></div>
+    <div id="day"><div class="top"><h2></h2><p></p></div><div id="strip" role="img"></div><div id="hours"></div></div>
+  </section>
+  <section id="activity" hidden>
+    <h1></h1>
+    <div id="week"><div><h2></h2><div class="bars"></div></div><div><h2></h2><div class="bars"></div></div></div>
+    <h2 id="eventsTitle"></h2>
+    <ul id="events"></ul>
+  </section>
+  <section id="settings" hidden>
+    <h1></h1>
+    <label><span></span><input type="checkbox" id="kill"></label>
+    <label><span></span><input type="checkbox" id="auto"></label>
+    <div class="row"><span></span><button id="serverForm"></button></div>
+    <p id="version"></p>
+    <p id="sources"></p>
+  </section>
+</main>
+<script type="module" src="screen.js"></script>
+</body>
+</html>

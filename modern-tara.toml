@@ -1,0 +1,25 @@
+# three.js 0.170.0 as its authors publish it. The file is never edited here; a newer
+# one replaces it whole (docs/adr/0015).
+[[waiver]]
+rule = "unicorn/*"
+stack = "js"
+paths = ["crates/perde-client/screen/three.module.min.js"]
+reason = "vendored three.js, kept byte for byte"
+
+[[waiver]]
+rule = "prefer-*"
+stack = "js"
+paths = ["crates/perde-client/screen/three.module.min.js"]
+reason = "vendored three.js, kept byte for byte"
+
+[[waiver]]
+rule = "no-*"
+stack = "js"
+paths = ["crates/perde-client/screen/three.module.min.js"]
+reason = "vendored three.js, kept byte for byte"
+
+[[waiver]]
+rule = "object-shorthand"
+stack = "js"
+paths = ["crates/perde-client/screen/three.module.min.js"]
+reason = "vendored three.js, kept byte for byte"

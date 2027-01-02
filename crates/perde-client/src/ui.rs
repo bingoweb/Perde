@@ -7,6 +7,7 @@ mod platform {
     use crate::app::{App, Switch};
     use crate::config::{self, Config, validate};
     use crate::model::ConnectionState;
+    use crate::panel::{self, Command, End, Panel};
     use crate::text;
     use crate::tray::{TIMER_POLL, TRAY_CALLBACK, Tray};
     use crate::{BUTTON_HEIGHT, MARGIN, WINDOW_HEIGHT, WINDOW_WIDTH};
@@ -15,6 +16,7 @@ mod platform {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
         WPARAM,
@@ -34,12 +36,13 @@ mod platform {
         AdjustWindowRect, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu,
         CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
         ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, FindWindowW, GetClientRect, GetCursorPos,
-        GetMessageW, GetWindowTextW, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
-        MB_ICONERROR, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostQuitMessage,
-        RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-        SetWindowTextW, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-        TranslateMessage, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND,
+        GetMessageW, GetWindowTextW, IDC_ARROW, IDYES, IsIconic, IsWindowVisible, LoadCursorW,
+        MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MF_SEPARATOR,
+        MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW,
+        ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+        WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
         WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED,
         WS_SYSMENU,
@@ -56,6 +59,14 @@ mod platform {
 
     const MENU_SHOW: usize = 1;
     const MENU_EXIT: usize = 3;
+
+    /// Sent by a second Perde: come to the front.
+    const SHOW_REQUEST: u32 = WM_APP + 2;
+    /// Polls between two looks at the counters, and between two saves of them.
+    const LOOK_EVERY: u32 = 10;
+    const SAVE_EVERY: u32 = 600;
+    /// After more crashes than this the plain window takes over until the next start.
+    const MAX_CRASHES: u32 = 3;
 
     const EDIT_URL_Y: i32 = 62;
     const EDIT_TOKEN_Y: i32 = 110;
@@ -162,6 +173,15 @@ mod platform {
         check_auto: bool,
         /// Held while this is the running Perde.
         instance: Option<Instance>,
+        /// The screen, while it is open.
+        panel: Option<Panel>,
+        /// The screen cannot run on this computer: this window stands in for it.
+        plain: bool,
+        /// Times the screen went down without being asked to.
+        crashes: u32,
+        polls: u32,
+        /// What the screen was last told in full.
+        told: (u64, u64),
     }
 
     thread_local! {
@@ -576,6 +596,10 @@ mod platform {
         show_edits(ui, false);
         ui.screen = Screen::Main;
         ui.error = None;
+        // The form was opened from the screen: back to it.
+        if ui.panel.is_some() {
+            unsafe { ShowWindow(ui.hwnd, SW_HIDE) };
+        }
         resize_client(ui.hwnd, WINDOW_HEIGHT);
         unsafe {
             SetFocus(ui.hwnd);
@@ -597,34 +621,39 @@ mod platform {
                     token,
                     kill_switch: ui.check_kill,
                     auto_start: ui.check_auto,
+                    places: ui.app.config().places.clone(),
                 };
-                let previous = ui.app.config();
-                let was_enabled = previous.auto_start && !previous.server_url.is_empty();
-                if config.auto_start
-                    && !std::env::current_exe().is_ok_and(|exe| crate::autostart::may_start(&exe))
-                {
-                    ui.error = Some(text::ERROR_STARTUP_PORTABLE);
+                if let Err(message) = store(&mut ui.app, config) {
+                    ui.error = Some(message);
                     invalidate(ui.hwnd);
                     return;
                 }
-                if crate::autostart::reconcile(config.auto_start).is_err() {
-                    ui.error = Some(text::ERROR_STARTUP);
-                    invalidate(ui.hwnd);
-                    return;
-                }
-                if config::save(&config).is_err() {
-                    ui.error = Some(if crate::autostart::reconcile(was_enabled).is_ok() {
-                        text::ERROR_SAVE
-                    } else {
-                        text::ERROR_STARTUP
-                    });
-                    invalidate(ui.hwnd);
-                    return;
-                }
-                ui.app.update_config(config);
                 close_settings(ui);
             }
         }
+    }
+
+    /// Save a configuration and work with it from now on.
+    fn store(app: &mut App, config: Config) -> Result<(), &'static str> {
+        let previous = app.config();
+        let was_enabled = previous.auto_start && !previous.server_url.is_empty();
+        if config.auto_start
+            && !std::env::current_exe().is_ok_and(|exe| crate::autostart::may_start(&exe))
+        {
+            return Err(text::ERROR_STARTUP_PORTABLE);
+        }
+        if crate::autostart::reconcile(config.auto_start).is_err() {
+            return Err(text::ERROR_STARTUP);
+        }
+        if config::save(&config).is_err() {
+            return Err(if crate::autostart::reconcile(was_enabled).is_ok() {
+                text::ERROR_SAVE
+            } else {
+                text::ERROR_STARTUP
+            });
+        }
+        app.update_config(config);
+        Ok(())
     }
 
     fn refresh_tray(ui: &mut Ui) {
@@ -685,19 +714,154 @@ mod platform {
         }
     }
 
+    /// Open the screen or bring it forward; where it cannot run, the plain window.
+    fn show_perde(hwnd: HWND) {
+        let shown = with_ui(|ui| {
+            if ui.plain || ui.screen == Screen::Settings {
+                return false;
+            }
+            if let Some(panel) = &ui.panel {
+                panel.show();
+                return true;
+            }
+            ui.panel = ui.app.runtime().as_ref().and_then(Panel::open);
+            ui.plain = ui.panel.is_none();
+            !ui.plain
+        });
+        if shown == Some(false) {
+            show_window(hwnd);
+        }
+    }
+
     fn toggle_window(hwnd: HWND) {
         unsafe {
             if IsWindowVisible(hwnd) != 0 {
                 ShowWindow(hwnd, SW_HIDE);
             } else {
+                show_perde(hwnd);
+            }
+        }
+    }
+
+    /// Ask with the program's own window: no other program can answer for the user.
+    /// One question at a time; what is asked for meanwhile is refused.
+    fn confirmed(question: &str) -> bool {
+        static ASKING: AtomicBool = AtomicBool::new(false);
+        if ASKING.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        let (question, title) = (wide(question), wide(text::APP_NAME));
+        let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND;
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let yes =
+            unsafe { MessageBoxW(null_mut(), question.as_ptr(), title.as_ptr(), style) == IDYES };
+        ASKING.store(false, Ordering::Relaxed);
+        yes
+    }
+
+    /// Change one of the two switches on behalf of the screen.
+    fn switch(change: impl FnOnce(&mut Config)) {
+        let failed = with_ui(|ui| {
+            let mut config = ui.app.config().clone();
+            change(&mut config);
+            let failed = store(&mut ui.app, config).err();
+            if let Some(panel) = &ui.panel {
+                panel.send(panel::live(&ui.app));
+            }
+            failed
+        });
+        if let Some(message) = failed.flatten() {
+            show_error(message);
+        }
+    }
+
+    /// Nothing here may run inside a borrow of UI: the questions pump messages.
+    fn obey(hwnd: HWND, command: Command) {
+        match command {
+            Command::Hello => {
+                with_ui(|ui| {
+                    ui.told = ui.app.history().mark();
+                    if let Some(panel) = &ui.panel {
+                        panel.send(panel::all(&ui.app));
+                        panel.send(panel::live(&ui.app));
+                    }
+                });
+            }
+            Command::Toggle => {
+                with_ui(|ui| {
+                    ui.app.toggle();
+                    refresh_tray(ui);
+                    if let Some(panel) = &ui.panel {
+                        panel.send(panel::live(&ui.app));
+                    }
+                });
+                invalidate(hwnd);
+            }
+            Command::KillSwitch(on) => {
+                if on || confirmed(text::CONFIRM_KILL_SWITCH) {
+                    switch(|config| config.kill_switch = on);
+                }
+            }
+            Command::AutoStart(on) => {
+                if on || confirmed(text::CONFIRM_AUTO_START) {
+                    switch(|config| config.auto_start = on);
+                }
+            }
+            Command::Server => {
+                with_ui(|ui| {
+                    if ui.screen == Screen::Main {
+                        open_settings(ui);
+                    }
+                });
                 show_window(hwnd);
             }
         }
     }
 
+    /// Count, tell the screen, and hear what it wants.
+    fn serve_panel(hwnd: HWND, changed: bool) {
+        let (commands, ended) = with_ui(|ui| {
+            ui.polls = ui.polls.wrapping_add(1);
+            let look = ui.polls.is_multiple_of(LOOK_EVERY);
+            if look || changed {
+                ui.app.observe(crate::history::unix_now());
+            }
+            if ui.polls.is_multiple_of(SAVE_EVERY) {
+                ui.app.save_history();
+            }
+            let Some(panel) = &mut ui.panel else {
+                return Default::default();
+            };
+            let commands = panel.commands();
+            if look || changed {
+                let mark = ui.app.history().mark();
+                if mark != ui.told {
+                    ui.told = mark;
+                    panel.send(panel::all(&ui.app));
+                }
+                panel.send(panel::live(&ui.app));
+            }
+            let ended = panel.ended();
+            if let Some(end) = ended {
+                ui.panel = None;
+                ui.crashes += u32::from(end == End::Crashed);
+                ui.plain |= end == End::NeverReady || ui.crashes > MAX_CRASHES;
+            }
+            (commands, ended)
+        })
+        .unwrap_or_default();
+        for command in commands {
+            obey(hwnd, command);
+        }
+        if matches!(ended, Some(End::NeverReady | End::Crashed)) {
+            show_perde(hwnd);
+        }
+    }
+
     /// True while the window is on the screen, not in the tray or minimised.
     fn window_open(hwnd: HWND) -> bool {
-        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+        with_ui(|ui| ui.panel.is_some()).unwrap_or_default()
+            || unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
     }
 
     fn revert(installed: crate::update::Installed) {
@@ -718,10 +882,13 @@ mod platform {
                 Ok(None) => return,
                 Err(err) => return crate::update::note_failure(&err),
             };
+        let open = window_open(hwnd);
         let Some(mut ui) = take_ui() else {
             return revert(installed);
         };
-        let open = window_open(hwnd);
+        // The new version opens its own screen and goes on counting.
+        let had_panel = ui.panel.take().is_some();
+        ui.app.save_history();
         let shown = unsafe { IsWindowVisible(hwnd) } != 0;
         // The old window must not stand frozen beside the new one.
         unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -754,6 +921,9 @@ mod platform {
         refresh_tray(&mut ui);
         UI.with(|cell| *cell.borrow_mut() = Some(ui));
         invalidate(hwnd);
+        if had_panel {
+            show_perde(hwnd);
+        }
     }
 
     // TrackPopupMenu pumps messages and DestroyWindow sends WM_DESTROY
@@ -783,7 +953,7 @@ mod platform {
             );
             DestroyMenu(menu);
             match command as usize {
-                MENU_SHOW => show_window(hwnd),
+                MENU_SHOW => show_perde(hwnd),
                 MENU_EXIT => {
                     DestroyWindow(hwnd);
                 }
@@ -812,6 +982,8 @@ mod platform {
         if let Some(mut tray) = ui.tray.take() {
             tray.remove();
         }
+        ui.panel = None;
+        ui.app.save_history();
         let restored = ui.app.shutdown();
         ui.fonts.destroy();
         restored
@@ -874,10 +1046,15 @@ mod platform {
                     if changed {
                         invalidate(hwnd);
                     }
+                    serve_panel(hwnd, changed);
                     if update {
                         install_update(hwnd);
                     }
                 }
+                0
+            }
+            SHOW_REQUEST => {
+                show_perde(hwnd);
                 0
             }
             TRAY_CALLBACK => {
@@ -1009,7 +1186,7 @@ mod platform {
                 drop(instance);
                 let existing = FindWindowW(class_name.as_ptr(), null());
                 if !existing.is_null() {
-                    show_window(existing);
+                    PostMessageW(existing, SHOW_REQUEST, 0, 0);
                     return None;
                 }
             }
@@ -1135,6 +1312,11 @@ mod platform {
                     check_kill: config_default_kill,
                     check_auto: config_default_auto,
                     instance: Some(instance),
+                    panel: None,
+                    plain: false,
+                    crashes: 0,
+                    polls: 0,
+                    told: (0, 0),
                 });
             });
             crate::autostart::set_execution_enabled(true);
@@ -1156,7 +1338,7 @@ mod platform {
             SetTimer(hwnd, TIMER_POLL, 100, None);
             // Without a tray icon a hidden window could never be reached again.
             if !in_tray || tray_missing {
-                ShowWindow(hwnd, SW_SHOW);
+                show_perde(hwnd);
                 UpdateWindow(hwnd);
             }
             if autostart_lost {

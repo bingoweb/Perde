@@ -24,7 +24,7 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 2. **DPI'a karşı gizlilik:** dış bağlantı gerçek TLS 1.3'tür, ClientHello parçalanır, içerik kendi şifreli çerçevesiyle ve dolguyla taşınır. Kabul: kart 1.7; kapı 1.
 3. **VPS relay:** mevcut Hostinger VPS'te `perde-relay`; tünel ucu, hedef bağlantıları, DNS çözme. Kabul: kart 1.2, 1.8.
 4. **Açılışta otomatik bağlanma ve kill switch:** Windows açılınca bağlanır; tünel düşünce internet kesilir, sızıntı olmaz. Kabul: kart 1.6; kapı 1.
-5. **Sistem tepsisi + sade koyu pencere:** bağlan/kes, durum, ayarlar (sunucu adresi, token). Kabul: kart 1.5, tasarım `docs/DESIGN.md`.
+5. **Sistem tepsisi + canlı ekran:** korumayı aç/kapat, durum, kullanım, geçmiş, ayarlar; yalnız gerçek veri (ADR-0015). Kabul: kart 2.20, tasarım `docs/DESIGN.md`.
    Ayrıca ayarlarda iki anahtar vardır: "Bağlantı düşünce interneti kes" ve "Windows açılışında başlat"; ikisi de varsayılan açıktır.
 6. **Otomatik güncelleme:** GitHub Releases'ten imzalı sürümler. Kabul: kart 1.9.
 
@@ -35,15 +35,17 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 - Birden fazla kullanıcı, hesap, üyelik ya da bulut senkronizasyonu — tek kullanıcı.
 - Yeni VPS veya yeni alan adı satın almak — mevcut Hostinger VPS ve `taylansoylu.tech` alt alan adı yeterli.
 - Genel amaçlı VPN ürünü ya da paylaşımlı çıkış — yalnız Taylan'ın kendi bilgisayarı ve kendi relay'i.
-- GUI çatısı, ikon kütüphanesi, animasyon kütüphanesi — Win32 yeterli, sade arayüz.
+- GUI çatısı, ikon kütüphanesi, animasyon kütüphanesi.
 - Reklam, telemetri, analitik — yok.
 
 ## 6. Veri ve gizlilik
 
 - Bilgisayarda yalnız yapılandırma saklanır: sunucu adresi ve tünel token'ı `%APPDATA%\Perde\config.json` içinde, yalnız kullanıcıya açık; geçici durum bellekten.
+- Ekranın geçmişi için yarım saatlik toplamlar (indirilen, gönderilen, engellenen, korunan süre) en çok 8 gün programın yanındaki `state/history.json` içinde tutulur. Site adı ve adres yazılmaz; hiçbir yere gönderilmez.
 - VPS'te trafik içeriği saklanmaz, log tutulmaz (yalnız servis başlangıç/hata logu sistem günlüğünde).
-- Hiçbir kişisel veri, çerez, geçmiş ya da öğrenci verisi toplanmaz; hiçbir veri üçüncü tarafa gönderilmez.
+- Hiçbir kişisel veri, çerez, gezinme geçmişi ya da öğrenci verisi toplanmaz; hiçbir veri üçüncü tarafa gönderilmez.
 - Gizli anahtarlar ve token'lar depoya girmez; örnek yapılandırma `*.example` adıyla yalnız yer tutucu içerir.
+- Koruma açıkken ve ekran görünürken bulut görüntüsü üç saatte bir açık bir kaynaktan tünel üzerinden alınır; istekte kişisel bilgi yoktur.
 - Üçüncü taraf hizmet: yalnızca Cloudflare (dış TLS ucu) ve mevcut Hostinger VPS. Dış TLS Cloudflare'de sonlanır; istemci ile relay arasındaki içerik ayrıca uçtan uca (ChaCha20-Poly1305, token ve el sıkışma nonce'undan türetilen anahtar) şifrelenir. Cloudflare ve ağ yolu yalnızca şifreli metni, çerçeve boyunu ve zamanı görür (ADR-0007). ISS bir Cloudflare adresine TLS 1.3 bağlantısını, `cloudflare-ech.com` adını ve paket boyu/zamanını görür; ECH kullanılamazsa `perde.taylansoylu.tech` adı da görülebilir (ADR-0014).
 - DNS sorgularını sunucudaki Unbound çözer, kaydetmez ve bilinen izleme adlarını engeller. Yalnız Unbound çalışmıyorken sorgular Quad9'a TLS ile gider (ADR-0014).
 - Kapsam: yalnız TCP 80/443 ve DNS (UDP/TCP 53). Perde çalışırken HTTP/3 (QUIC, UDP 443) engellenir ve tarayıcılar TCP 443 üzerinden tünele devam eder. Relay adı ilk bağlantıda sistem DNS'i yerine DoH (1.1.1.1) ile çözülür (ADR-0007).
@@ -53,7 +55,7 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 - Platform: Windows 11 Home Single Language, MSI PRO ADL-U Cubi 5, Wi-Fi 6E AX211; hedef ağ ev/ISS.
 - Başarım: web gezinmesinde belirgin yavaşlama olmaması; bağlantı 1 saniye içinde kurulur; çevrimdışıyken uygulama hata vermeden bekler.
 - Bütçe ve bağımlılık: yeni ücretli hizmet yok; Rust 1.100.1 + cargo; izinli crate'ler `AGENTS.md` §3'te.
-- Dil: yalnız doğru ve sade Türkçe; kullanıcı metinleri `crates/perde-client/src/text.rs` içinde.
+- Dil: yalnız doğru ve sade Türkçe; kullanıcı metinleri `crates/perde-client/src/text.rs` ve `crates/perde-client/screen/texts.js` içinde.
 - Yönetici yetkisi gerekir (WinDivert sürücüsü, Windows Filtre Platformu kill switch'i); uygulama bunu kendisi ister.
 
 ## 8. Riskler ve varsayımlar

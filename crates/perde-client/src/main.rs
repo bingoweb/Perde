@@ -24,6 +24,14 @@ fn main() {
         let pid = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
         std::process::exit(perde_client::watchdog::run(pid));
     }
+    #[cfg(windows)]
+    if let Some(pos) = args
+        .iter()
+        .position(|arg| arg == perde_client::panel::SCREEN_FLAG)
+    {
+        let pipe = args.get(pos + 1).map_or("", String::as_str);
+        std::process::exit(perde_client::screen::run(pipe));
+    }
     if let Some(pos) = args.iter().position(|arg| arg == "--duman") {
         attach_console();
         let seconds = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(30);

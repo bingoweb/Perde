@@ -53,7 +53,7 @@ ChatGPT never uses the delegation tools `talvora_codex_*` or `talvora_claude_*` 
 | Agent documents under `docs/codex/` (STATUS, ROADMAP cards, PROPOSALS, QUEUE-ADDITIONS, CONTEXT7, AUDIT, CODEX-PROMPT) with their English section names, the governance sections of this file | **English** |
 | Code identifiers, comments, log messages, error codes, test names | **English** |
 | **Commit messages and everything published on GitHub** (release titles and notes, public pages, issue/PR texts) | **Turkish, written the way the developer himself would write it**, never naming AI or a tool; last line `Card: <ID>` (§8) |
-| Product text shown to users | **Turkish**, only in `crates/perde-client/src/text.rs`, copied **character for character** from the card. Correct TDK spelling and grammar is mandatory; never reword a Turkish string yourself — report a doubt as a finding. |
+| Product text shown to users | **Turkish**, only in `crates/perde-client/src/text.rs` and `crates/perde-client/screen/texts.js`, copied **character for character** from the card. Correct TDK spelling and grammar is mandatory; never reword a Turkish string yourself — report a doubt as a finding. |
 | Product, design and ADR documents (`docs/adr/`, `docs/PRODUCT.md`, `docs/DESIGN.md` and other reference docs) | Turkish |
 | **Every reply/report to the user in chat** (Claude and the agent), and the gate's lines such as `Hepsi geçti.` | **Turkish — always**, with careful grammar and correct diacritics |
 
@@ -228,8 +228,8 @@ Perde, Windows 11 bilgisayardaki web ve DNS trafiğini VPS'teki kendi relay'ine 
 | D2 | Tünelin uç noktası mevcut Hostinger VPS'teki `perde-relay` servisidir; dış katman Cloudflare tüneli üzerinden gerçek TLS 1.3'tür (`perde.taylansoylu.tech`). | 0002 |
 | D3 | Tünelden yalnız web (TCP 80/443) ve DNS (UDP/TCP 53) trafiği geçer; diğer trafik doğrudan çıkar. | 0003 |
 | D4 | Yakalama sistem genelindedir (WinDivert), açılışta otomatik başlar ve kill switch istenen bağlantı yokken trafiği keser; kullanıcı bağlantıyı kendisi kesince internet normale döner. | 0004, 0008, 0009 |
-| D5 | Arayüz sistem tepsisi + sade koyu penceredir; tüm kullanıcı metinleri `crates/perde-client/src/text.rs` içinde Türkçedir. | 0005 |
-| D6 | Windows istemcisi ve VPS relay'i Rust (cargo) ile yazılır; GUI çatısı kullanılmaz, Win32 API yeterlidir. | 0001 |
+| D5 | Arayüz sistem tepsisi + canlı ekrandır. Ekran yönetici yetkisi olmayan ayrı süreçte çalışır, yalnız gerçek veri gösterir. Metinler Türkçedir: ekranınkiler `crates/perde-client/screen/texts.js`, ötekiler `crates/perde-client/src/text.rs`. | 0015 |
+| D6 | Windows istemcisi ve VPS relay'i Rust (cargo) ile yazılır; GUI çatısı kullanılmaz; ekran WebView2 ile, kalanı Win32 ile çizilir. | 0001, 0015 |
 
 ## 3. Technology allowlist
 
@@ -237,8 +237,8 @@ Perde, Windows 11 bilgisayardaki web ve DNS trafiğini VPS'teki kendi relay'ine 
 - `crates/perde-core`, `crates/perde-client` (Windows istemcisi: Win32 API), `crates/perde-relay` (VPS).
 - İzinli crate'ler `Cargo.lock`'ta olanlardır; yeni bir crate kartta adı ve sürümüyle yazılmadıkça veya ADR olmadıkça eklenmez.
 - Başlangıç: `windows = 0.101.0` (Win32). Sonraki kartların ekleyeceği adaylar: `tokio = 1.55.1`, `axum = 0.8.9`, `tokio-tungstenite = 0.30.0`, `rustls = 0.23.49`, `serde = 1.0.230`, `serde_json = 1.0.157`, `sha2 = 0.11.3`, `hmac = 0.13.0`, `rand = 0.10.5`, `clap = 4.6.10`, `windivert = 0.6.0`, `socket2 = 0.6.7` (ADR-0008).
-- GUI çatısı, UI kütüphanesi, animasyon kütüphanesi ve ikon kütüphanesi yoktur; arayüz Win32 ile çizilir.
-- Python yalnız `uv` ile (betikler); üçüncü taraf JS paketi yoktur.
+- GUI çatısı, UI kütüphanesi, animasyon kütüphanesi ve ikon kütüphanesi yoktur. Ekran: `webview2-com = 0.39.1`, `windows = 0.62.2` ve depodaki `three.js 0.170.0` (ADR-0015).
+- Python yalnız `uv` ile (betikler); `three.js` dışında üçüncü taraf JS yoktur, paket yöneticisi ve derleme adımı eklenmez.
 
 **Araçlar:** `pwsh` 7 kapı betikleri, `modern-tara` (kapı + CI), GitHub Actions.
 
@@ -248,7 +248,7 @@ Perde, Windows 11 bilgisayardaki web ve DNS trafiğini VPS'teki kendi relay'ine 
 
 ```
 crates/perde-core/      Ortak tünel çerçevesi, sabitler, hata tipleri (kütüphane)
-crates/perde-client/    Windows istemcisi: sistem tepsisi + sade pencere, yakalama, tünel
+crates/perde-client/    Windows istemcisi: sistem tepsisi, canlı ekran (`screen/`), yakalama, tünel
 crates/perde-relay/     VPS relay'i: tünel ucu, DNS çözücü, hedef bağlantıları
 scripts/                Kapı (`kapi.ps1`), modern tarama (`modern-gate.ps1`), ajan bağlamı (`Get-CodexContext.ps1`)
 docs/                   Ürün, tasarım, ADR'ler, ajana yönelik `docs/codex/`
@@ -284,7 +284,7 @@ Only the active phase in `docs/codex/STATUS.md`. A phase closes only when every 
 - New behaviour has a test.
 - Affected docs tell the truth.
 - `docs/codex/STATUS.md` updated.
-- Every user-visible text is Turkish and lives in `crates/perde-client/src/text.rs`.
+- Every user-visible text is Turkish and lives in `crates/perde-client/src/text.rs` or, for the screen, `crates/perde-client/screen/texts.js`.
 
 ## 8. Commit rules
 

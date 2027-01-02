@@ -1,7 +1,7 @@
 # ADR-0005 — Arayüz: sistem tepsisi ve sade koyu pencere
 
 - Tarih: 2026-12-29
-- Durum: Kabul edildi
+- Durum: Yerini ADR-0015 aldı
 - Karar sahibi: Taylan (kullanıcı); hazırlayan: Claude
 
 ## Bağlam

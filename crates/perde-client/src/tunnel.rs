@@ -117,6 +117,8 @@ pub struct TunnelStats {
     pub frames_sent: u64,
     pub frames_received: u64,
     pub payload_bytes: u64,
+    /// The part of `payload_bytes` that came from the relay.
+    pub received_bytes: u64,
     pub padding_bytes: u64,
 }
 
@@ -138,6 +140,7 @@ struct Counters {
     frames_sent: AtomicU64,
     frames_received: AtomicU64,
     payload_bytes: AtomicU64,
+    received_bytes: AtomicU64,
     padding_bytes: AtomicU64,
 }
 
@@ -147,6 +150,7 @@ impl Counters {
             frames_sent: AtomicU64::new(0),
             frames_received: AtomicU64::new(0),
             payload_bytes: AtomicU64::new(0),
+            received_bytes: AtomicU64::new(0),
             padding_bytes: AtomicU64::new(0),
         }
     }
@@ -156,6 +160,7 @@ impl Counters {
             frames_sent: self.frames_sent.load(Ordering::Relaxed),
             frames_received: self.frames_received.load(Ordering::Relaxed),
             payload_bytes: self.payload_bytes.load(Ordering::Relaxed),
+            received_bytes: self.received_bytes.load(Ordering::Relaxed),
             padding_bytes: self.padding_bytes.load(Ordering::Relaxed),
         }
     }
@@ -1321,6 +1326,9 @@ where
             };
             counters.frames_received.fetch_add(1, Ordering::Relaxed);
             counters
+                .received_bytes
+                .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+            counters
                 .payload_bytes
                 .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
             counters
@@ -1885,6 +1893,7 @@ mod tests {
             token: "local".into(),
             auto_start: false,
             kill_switch: false,
+            ..crate::config::Config::default()
         });
         app.connect();
         for _ in 0..200 {
