@@ -14,6 +14,7 @@ pub mod killswitch;
 pub mod model;
 pub mod panel;
 pub mod paths;
+#[cfg(windows)]
 pub mod screen;
 pub mod speed;
 pub mod standby;

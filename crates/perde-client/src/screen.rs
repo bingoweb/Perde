@@ -125,7 +125,6 @@ fn keep_clouds(path: &std::path::Path, protected: &Arc<AtomicBool>, tell: &impl 
     }
 }
 
-#[cfg(windows)]
 mod platform {
     use super::*;
     use std::cell::RefCell;
@@ -764,7 +763,6 @@ mod platform {
     }
 }
 
-#[cfg(windows)]
 pub use platform::run;
 
 #[cfg(test)]
