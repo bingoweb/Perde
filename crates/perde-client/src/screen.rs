@@ -7,18 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Address of the pages. The name cannot exist on the internet (RFC 2606).
-const ORIGIN: &str = "https://perde.invalid/";
+pub const ORIGIN: &str = "https://perde.invalid/";
 
 /// The clouds of the last hours over the whole earth, renewed every three hours from
 /// satellite images (EUMETSAT, prepared by clouds.matteason.co.uk, CC0).
-const CLOUDS_URL: &str = "https://clouds.matteason.co.uk/images/4096x2048/clouds.jpg";
-const CLOUDS_RENEWED: Duration = Duration::from_hours(3);
+pub const CLOUDS_URL: &str = "https://clouds.matteason.co.uk/images/4096x2048/clouds.jpg";
+pub const CLOUDS_RENEWED: Duration = Duration::from_hours(3);
 /// Older clouds are no longer those of today and are not shown.
-const CLOUDS_OLD: Duration = Duration::from_hours(12);
-const CLOUDS_MAX: u64 = 8 * 1024 * 1024;
+pub const CLOUDS_OLD: Duration = Duration::from_hours(12);
+pub const CLOUDS_MAX: u64 = 8 * 1024 * 1024;
 
 /// A file of the page and its type.
-fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
+pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     macro_rules! file {
         ($name:literal, $kind:literal) => {
             (
@@ -47,13 +47,13 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
 }
 
 /// Path of a file of the page; None for every other address.
-fn page_path(url: &str) -> Option<&str> {
+pub fn page_path(url: &str) -> Option<&str> {
     let path = url.strip_prefix(ORIGIN)?;
     Some(path.split(['?', '#']).next().unwrap_or(path))
 }
 
 /// The page loads nothing but its own files.
-fn headers(kind: &str) -> String {
+pub fn headers(kind: &str) -> String {
     format!(
         "Content-Type: {kind}\r\n\
          Cache-Control: no-store\r\n\
@@ -65,17 +65,17 @@ fn headers(kind: &str) -> String {
 }
 
 /// A whole JPEG, not the page of an error or half a download.
-fn is_jpeg(bytes: &[u8]) -> bool {
+pub fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() > 10_000 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) && bytes.ends_with(&[0xFF, 0xD9])
 }
 
-fn file_age(path: &std::path::Path) -> Option<Duration> {
+pub fn file_age(path: &std::path::Path) -> Option<Duration> {
     let changed = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(changed.elapsed().unwrap_or_default())
 }
 
 /// The message that there are clouds to show, with the hour they are from.
-fn clouds_message(path: &std::path::Path) -> Option<String> {
+pub fn clouds_message(path: &std::path::Path) -> Option<String> {
     let age = file_age(path)?;
     (age < CLOUDS_OLD).then(|| {
         let at = crate::history::unix_now().saturating_sub(age.as_secs());
@@ -83,7 +83,7 @@ fn clouds_message(path: &std::path::Path) -> Option<String> {
     })
 }
 
-fn fetch_clouds(path: &std::path::Path) -> Result<(), String> {
+pub fn fetch_clouds(path: &std::path::Path) -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_mins(1)))
         .build()
@@ -105,7 +105,7 @@ fn fetch_clouds(path: &std::path::Path) -> Result<(), String> {
 
 /// Keep the clouds of today, as long as Perde protects: without it the service would
 /// see the address of the user.
-fn keep_clouds(path: &std::path::Path, protected: &Arc<AtomicBool>, tell: &impl Fn(String)) {
+pub fn keep_clouds(path: &std::path::Path, protected: &Arc<AtomicBool>, tell: &impl Fn(String)) {
     let mut pause = Duration::ZERO;
     loop {
         std::thread::sleep(pause);
@@ -126,6 +126,7 @@ fn keep_clouds(path: &std::path::Path, protected: &Arc<AtomicBool>, tell: &impl 
     }
 }
 
+#[cfg(windows)]
 mod platform {
     use super::*;
     use std::cell::RefCell;
@@ -764,6 +765,7 @@ mod platform {
     }
 }
 
+#[cfg(windows)]
 pub use platform::run;
 
 #[cfg(test)]

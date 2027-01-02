@@ -8,7 +8,7 @@ const STEP = 200;
 const STEPS = 150;
 const SPAN = STEP * STEPS;
 const LISTED = 5;
-const COLOURS = ['#4c9dff', '#35d0c4', '#b58cff', '#ffbd5c', '#ff8fa3', '#8bd450', '#5cc8ff', '#e6a06b'];
+const COLOURS = ['#4c9dff', '#35d0c4', '#b58cff', '#ffbd5c', '#ff8fa3', '#8bd450', '#e6a06b', '#5cc8ff', '#f2e35c', '#e07be0', '#59d9a0', '#c9b79c', '#ff7a59', '#9fb4ff', '#a3d9d0', '#d98880'];
 const OTHER = '#5d7186';
 const PLAIN = '#7f92a6';
 

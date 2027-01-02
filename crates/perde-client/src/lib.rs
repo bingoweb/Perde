@@ -1,7 +1,6 @@
 //! Perde Windows client library.
 
 pub mod app;
-pub mod auth;
 pub mod autostart;
 pub mod bridge;
 pub mod capture;
@@ -14,7 +13,6 @@ pub mod killswitch;
 pub mod model;
 pub mod panel;
 pub mod paths;
-#[cfg(windows)]
 pub mod screen;
 pub mod sides;
 pub mod speed;
