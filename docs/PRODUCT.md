@@ -41,12 +41,13 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 ## 6. Veri ve gizlilik
 
 - Bilgisayarda yalnız yapılandırma saklanır: sunucu adresi ve tünel token'ı `%APPDATA%\Perde\config.json` içinde, yalnız kullanıcıya açık; geçici durum bellekten.
-- Ekranın geçmişi için yarım saatlik toplamlar (indirilen, gönderilen, engellenen, korunan süre) en çok 8 gün programın yanındaki `state/history.json` içinde tutulur. Site adı ve adres yazılmaz; hiçbir yere gönderilmez. "Görünen" sayfası açıkken site adları ve adresler bellekte en çok 30 saniye tutulur (ADR-0017).
+- Ekranın geçmişi için yarım saatlik toplamlar (indirilen, gönderilen, engellenen, korunan süre) en çok 8 gün programın yanındaki `state/history.json` içinde tutulur. Site adı ve adres yazılmaz; hiçbir yere gönderilmez. "Görünen" sayfası açıkken site adları ve adresler bellekte en çok 30 saniye tutulur (ADR-0017). "Harita" sayfası açıkken program, site ve yer toplamları bellekte tutulur, sayfa kapanınca silinir (ADR-0018).
 - VPS'te trafik içeriği saklanmaz, log tutulmaz (yalnız servis başlangıç/hata logu sistem günlüğünde).
 - Hiçbir kişisel veri, çerez, gezinme geçmişi ya da öğrenci verisi toplanmaz; hiçbir veri üçüncü tarafa gönderilmez.
 - Gizli anahtarlar ve token'lar depoya girmez; örnek yapılandırma `*.example` adıyla yalnız yer tutucu içerir.
 - Koruma açıkken ve ekran görünürken bulut görüntüsü üç saatte bir açık bir kaynaktan tünel üzerinden alınır; istekte kişisel bilgi yoktur.
 - Üçüncü taraf hizmet: yalnızca Cloudflare (dış TLS ucu) ve mevcut Hostinger VPS. Dış TLS Cloudflare'de sonlanır; istemci ile relay arasındaki içerik ayrıca uçtan uca (ChaCha20-Poly1305; anahtar her bağlantıda X25519 ve ML-KEM-768 ile yeniden üretilir, token ile doğrulanır, ADR-0016) şifrelenir. Cloudflare ve ağ yolu yalnızca şifreli metni, çerçeve boyunu ve zamanı görür (ADR-0007). ISS bir Cloudflare adresine TLS 1.3 bağlantısını, `cloudflare-ech.com` adını ve paket boyu/zamanını görür; ECH kullanılamazsa `perde.taylansoylu.tech` adı da görülebilir (ADR-0014).
+- Bağlantıların yerini sunucudaki veritabanı kopyası söyler; hiçbir adres dışarı sorulmaz. Sunucu bu dosyayı ayda bir DB-IP'den indirir (ADR-0018).
 - DNS sorgularını sunucudaki Unbound çözer, kaydetmez ve bilinen izleme adlarını engeller. Yalnız Unbound çalışmıyorken sorgular Quad9'a TLS ile gider (ADR-0014).
 - Kapsam: yalnız TCP 80/443 ve DNS (UDP/TCP 53). Perde çalışırken HTTP/3 (QUIC, UDP 443) engellenir ve tarayıcılar TCP 443 üzerinden tünele devam eder. Relay adı ilk bağlantıda sistem DNS'i yerine DoH (1.1.1.1) ile çözülür (ADR-0007).
 

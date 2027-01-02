@@ -1,6 +1,7 @@
 //! WebSocket tunnel server: handshake, streams and DNS frames.
 
 use crate::auth;
+use crate::places::{DEFAULT_PATH, Places};
 use crate::relay;
 use axum::Router;
 use axum::body::Bytes;
@@ -12,6 +13,7 @@ use axum::routing::get;
 use perde_core::crypto::SessionCipher;
 use perde_core::exchange;
 use perde_core::frame::{Frame, FrameKind, HEADER_LEN, parse_open_payload};
+use perde_core::origin::Origin;
 use perde_core::{FEATURES, HANDSHAKE_VERSION, MAX_PADDING, MAX_PAYLOAD, PROTOCOL_VERSION, flow};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -107,15 +109,18 @@ impl RelayConfig {
 pub struct AppState {
     config: Arc<RelayConfig>,
     version: Arc<str>,
+    pub places: Arc<Places>,
 }
 
 impl AppState {
     /// Build state from configuration.
     #[must_use]
     pub fn new(config: RelayConfig) -> Self {
+        let places = std::env::var_os("PERDE_PLACES").unwrap_or_else(|| DEFAULT_PATH.into());
         Self {
             config: Arc::new(config),
             version: Arc::from(env!("CARGO_PKG_VERSION")),
+            places: Arc::new(Places::new(places.into())),
         }
     }
 }
@@ -382,7 +387,11 @@ struct Out {
     bulk: mpsc::Sender<Frame>,
 }
 
-async fn connect_target(payload: &[u8], config: &RelayConfig) -> Result<TcpStream, &'static str> {
+/// Connect to the target, and say how long it took to answer.
+async fn connect_target(
+    payload: &[u8],
+    config: &RelayConfig,
+) -> Result<(TcpStream, Duration), &'static str> {
     let (host, port) = parse_open_payload(payload).map_err(|_| "bad open payload")?;
     if !config.allowed_ports.contains(&port) {
         return Err("port not allowed");
@@ -401,13 +410,15 @@ async fn connect_target(payload: &[u8], config: &RelayConfig) -> Result<TcpStrea
             .ok_or("address not allowed")?;
         SocketAddr::new(ip, port)
     };
+    let asked = Instant::now();
     let stream = match (TcpStream::connect(target).await, config.dns_fallback) {
         (Err(err), Some(other)) if port == 53 && relay::is_down(&err) => {
             TcpStream::connect(other).await
         }
         (result, _) => result,
     };
-    stream.map_err(|_| "connect failed")
+    let stream = stream.map_err(|_| "connect failed")?;
+    Ok((stream, asked.elapsed()))
 }
 
 async fn run_stream(open: Frame, state: AppState, mut input: mpsc::Receiver<Vec<u8>>, out: Out) {
@@ -432,8 +443,8 @@ async fn run_stream(open: Frame, state: AppState, mut input: mpsc::Receiver<Vec<
             }
         }
     };
-    let stream = match result {
-        Ok(stream) => stream,
+    let (stream, answered) = match result {
+        Ok(connected) => connected,
         Err(reason) => {
             let _ = out
                 .urgent
@@ -447,9 +458,16 @@ async fn run_stream(open: Frame, state: AppState, mut input: mpsc::Receiver<Vec<
         }
     };
     let _ = stream.set_nodelay(true);
+    let origin = Origin {
+        answered,
+        place: stream
+            .peer_addr()
+            .ok()
+            .and_then(|peer| state.places.find(peer.ip().to_canonical())),
+    };
     if out
         .urgent
-        .send(Frame::new(FrameKind::OpenOk, id, vec![]))
+        .send(Frame::new(FrameKind::OpenOk, id, origin.to_bytes()))
         .await
         .is_err()
     {

@@ -129,16 +129,16 @@ impl PortMap {
         Some(port)
     }
 
-    /// Take over an arriving connection. A program may use the same port for the
+    /// Take over an arriving connection: the port of the program, and its target. A program may use the same port for the
     /// same address again as soon as the connection before has finished.
-    fn accept(&self, peer: SocketAddr) -> Option<Target> {
+    fn accept(&self, peer: SocketAddr) -> Option<(u16, Target)> {
         let mut routes = self.inner.lock().expect("port map");
         let (flow, stage) = routes.by_port.get_mut(&peer.port())?;
         if flow.source.ip() != peer.ip() || matches!(stage, Stage::Active) {
             return None;
         }
         *stage = Stage::Active;
-        Some(flow.target)
+        Some((flow.source.port(), flow.target))
     }
 
     pub fn original(&self, port: u16) -> Option<(u16, Target)> {
@@ -900,14 +900,14 @@ async fn handle_connection(
     inside: Arc<Inside>,
     health: Arc<TrafficHealth>,
 ) {
-    let Some(target) = ports.accept(peer) else {
+    let Some((source, target)) = ports.accept(peer) else {
         return;
     };
     let _finish = Finish {
         ports,
         port: peer.port(),
     };
-    let mut follow = inside.follow(target.ip);
+    let mut follow = inside.follow(target.ip, source);
     let _ = stream.set_nodelay(true);
     let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
     let Ok(mut handle) = tunnel.open_early(&target.ip.to_string(), target.port).await else {
@@ -944,7 +944,7 @@ async fn handle_connection(
                 }
             }
             event = next_event(&mut handle, deadline) => match event {
-                FromTunnel::Opened => {}
+                FromTunnel::Opened => follow.reached(handle.take_origin()),
                 FromTunnel::NotOpened => {
                     health.record_tcp_error();
                     break;
@@ -1067,7 +1067,7 @@ mod tests {
         assert_ne!(one, two);
         assert_eq!(ports.register(src, b), Some(two));
         assert_eq!(ports.original(two), Some((50000, b)));
-        assert_eq!(ports.accept(src), Some(a));
+        assert_eq!(ports.accept(src), Some((src.port(), a)));
         assert!(ports.accept(src).is_none());
         assert_eq!(ports.original(one), Some((50000, a)));
     }
@@ -1085,12 +1085,12 @@ mod tests {
         };
         let start = Instant::now();
         assert_eq!(ports.register_at(source, target(1), start), Some(50000));
-        assert_eq!(ports.accept(source), Some(target(1)));
+        assert_eq!(ports.accept(source), Some((source.port(), target(1))));
         ports.finish(50000);
         assert_eq!(ports.original(50000), Some((50000, target(1))));
         // The same port to the same address again is a new connection.
         assert_eq!(ports.register_at(source, target(1), start), Some(50000));
-        assert_eq!(ports.accept(source), Some(target(1)));
+        assert_eq!(ports.accept(source), Some((source.port(), target(1))));
         assert_eq!(ports.accept(source), None, "in use");
         ports.finish(50000);
         // To another address it gets a port of its own until the old one is over.

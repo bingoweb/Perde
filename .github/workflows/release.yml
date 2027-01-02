@@ -195,8 +195,8 @@ jobs:
           SSH="ssh -i ~/.ssh/perde_vps -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts_perde root@$VPS_HOST"
           SCP="scp -i ~/.ssh/perde_vps -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts_perde"
           $SCP dist/perde-relay "root@$VPS_HOST:/root/perde-relay"
-          $SCP deploy/install-vps.sh deploy/perde-relay.service "root@$VPS_HOST:/root/perde-deploy/"
-          $SSH "cd /root/perde-deploy && sed -i 's/\r$//' install-vps.sh && chmod +x install-vps.sh && bash install-vps.sh /root/perde-relay >/dev/null && systemctl is-active perde-relay"
+          $SCP deploy/install-vps.sh deploy/perde-relay.service deploy/perde-places.{sh,service,timer} "root@$VPS_HOST:/root/perde-deploy/"
+          $SSH "cd /root/perde-deploy && sed -i 's/\r$//' install-vps.sh perde-places.sh && chmod +x install-vps.sh && bash install-vps.sh /root/perde-relay >/dev/null && systemctl is-active perde-relay"
           for i in $(seq 1 18); do
             BODY=$(curl -fsS -m 10 https://perde.taylansoylu.tech/healthz || true)
             if echo "$BODY" | grep -q "\"version\":\"$VERSION\""; then

@@ -3,6 +3,9 @@
 /// Product name shown in the title bar and tray tooltip.
 pub const APP_NAME: &str = perde_core::APP_NAME;
 
+/// Windows itself and its services, in the list of programs.
+pub const WINDOWS: &str = "Windows";
+
 /// Status shown while the tunnel is not connected.
 pub const STATUS_DISCONNECTED: &str = "Bağlı değil";
 

@@ -514,7 +514,10 @@ async fn one_time_keys_carry_a_long_session() {
     let mut client = Client { ws, cipher };
     let open = Frame::new(FrameKind::Open, 1, open_payload("127.0.0.1", port));
     client.send(&open).await;
-    assert_eq!(client.recv().await.kind, FrameKind::OpenOk);
+    let opened = client.recv().await;
+    assert_eq!(opened.kind, FrameKind::OpenOk);
+    let origin = perde_core::origin::Origin::from_bytes(&opened.payload).expect("origin");
+    assert!(origin.answered < Duration::from_secs(1) && origin.place.is_none());
     for number in 0..5_000u32 {
         let text = number.to_be_bytes().to_vec();
         client

@@ -236,7 +236,7 @@ Perde, Windows 11 bilgisayardaki web ve DNS trafiğini VPS'teki kendi relay'ine 
 **Rust** (cargo, Rust 1.100.1):
 - `crates/perde-core`, `crates/perde-client` (Windows istemcisi: Win32 API), `crates/perde-relay` (VPS).
 - İzinli crate'ler `Cargo.lock`'ta olanlardır; yeni bir crate kartta adı ve sürümüyle yazılmadıkça veya ADR olmadıkça eklenmez.
-- Başlangıç: `windows = 0.101.0` (Win32). Sonraki kartların ekleyeceği adaylar: `tokio = 1.55.1`, `axum = 0.8.9`, `tokio-tungstenite = 0.30.0`, `rustls = 0.23.49`, `serde = 1.0.230`, `serde_json = 1.0.157`, `sha2 = 0.11.3`, `hmac = 0.13.0`, `rand = 0.10.5`, `clap = 4.6.10`, `windivert = 0.6.0`, `socket2 = 0.6.7` (ADR-0008).
+- Başlangıç: `windows = 0.101.0` (Win32). Sonraki kartların ekleyeceği adaylar: `tokio = 1.55.1`, `axum = 0.8.9`, `tokio-tungstenite = 0.30.0`, `rustls = 0.23.49`, `serde = 1.0.230`, `serde_json = 1.0.157`, `sha2 = 0.11.3`, `hmac = 0.13.0`, `rand = 0.10.5`, `clap = 4.6.10`, `windivert = 0.6.0`, `socket2 = 0.6.7` (ADR-0008), `maxminddb = 0.35.0` (ADR-0018).
 - GUI çatısı, UI kütüphanesi, animasyon kütüphanesi ve ikon kütüphanesi yoktur. Ekran: `webview2-com = 0.39.1`, `windows = 0.62.2` ve depodaki `three.js 0.170.0` (ADR-0015).
 - Python yalnız `uv` ile (betikler); `three.js` dışında üçüncü taraf JS yoktur, paket yöneticisi ve derleme adımı eklenmez.
 

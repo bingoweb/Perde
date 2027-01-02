@@ -48,7 +48,15 @@ if [ -f /etc/unbound/unbound.conf.d/perde.conf ] \
 fi
 
 install -o root -g root -m 0644 "$SCRIPT_DIR/perde-relay.service" /etc/systemd/system/perde-relay.service
+install -d -o root -g root -m 0755 /usr/local/lib/perde
+install -o root -g root -m 0755 "$SCRIPT_DIR/perde-places.sh" /usr/local/lib/perde/perde-places.sh
+for UNIT in perde-places.service perde-places.timer; do
+  install -o root -g root -m 0644 "$SCRIPT_DIR/$UNIT" "/etc/systemd/system/$UNIT"
+done
 systemctl daemon-reload
+systemctl enable --now perde-places.timer
+# The relay runs without the places; nobody has to wait for the first file.
+[ -f /var/lib/perde/places.mmdb ] || systemctl start --no-block perde-places.service
 systemctl enable --now perde-relay.service
 systemctl restart perde-relay.service
 

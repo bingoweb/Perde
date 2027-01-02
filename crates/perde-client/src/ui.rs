@@ -67,6 +67,8 @@ mod platform {
     const SAVE_EVERY: u32 = 600;
     /// Polls between two messages of the page that compares both sides.
     const COMPARE_EVERY: u32 = 2;
+    /// The same for the map.
+    const MAP_EVERY: u32 = 5;
     /// After more crashes than this the plain window takes over until the next start.
     const MAX_CRASHES: u32 = 3;
 
@@ -783,7 +785,7 @@ mod platform {
             Command::Hello => {
                 with_ui(|ui| {
                     // A page that starts again asks again.
-                    ui.app.compare(false);
+                    ui.app.stop_looking();
                     ui.told = ui.app.history().mark();
                     if let Some(panel) = &ui.panel {
                         panel.send(panel::all(&ui.app));
@@ -813,6 +815,9 @@ mod platform {
             }
             Command::Compare(on) => {
                 with_ui(|ui| ui.app.compare(on));
+            }
+            Command::Map(on) => {
+                with_ui(|ui| ui.app.follow_map(on));
             }
             Command::Server => {
                 with_ui(|ui| {
@@ -853,10 +858,15 @@ mod platform {
             {
                 panel.send(message);
             }
+            if ui.polls.is_multiple_of(MAP_EVERY)
+                && let Some(message) = ui.app.mapped()
+            {
+                panel.send(message);
+            }
             let ended = panel.ended();
             if let Some(end) = ended {
                 ui.panel = None;
-                ui.app.compare(false);
+                ui.app.stop_looking();
                 ui.crashes += u32::from(end == End::Crashed);
                 ui.plain |= end == End::NeverReady || ui.crashes > MAX_CRASHES;
             }
@@ -901,7 +911,7 @@ mod platform {
         };
         // The new version opens its own screen and goes on counting.
         let had_panel = ui.panel.take().is_some();
-        ui.app.compare(false);
+        ui.app.stop_looking();
         ui.app.save_history();
         let shown = unsafe { IsWindowVisible(hwnd) } != 0;
         // The old window must not stand frozen beside the new one.
@@ -997,7 +1007,7 @@ mod platform {
             tray.remove();
         }
         ui.panel = None;
-        ui.app.compare(false);
+        ui.app.stop_looking();
         ui.app.save_history();
         let restored = ui.app.shutdown();
         ui.fonts.destroy();

@@ -31,9 +31,11 @@ IBM Plex Sans, sayılarda IBM Plex Sans Condensed; dosyaları programın içinde
 
 ## 5. Yerleşim
 
-Solda dört sayfa: Koruma, Görünen, Etkinlik, Ayarlar. Koruma sayfasında üstte durum ile dünya, altında hız grafiği ve bugünün toplamı, en altta son 24 saat. Pencere 1180 × 752 açılır, 460 × 560'a kadar küçülür; dar pencerede bölümler alt alta gelir. Kapatınca program tepside kalır.
+Solda beş sayfa: Koruma, Görünen, Harita, Etkinlik, Ayarlar. Koruma sayfasında üstte durum ile dünya, altında hız grafiği ve bugünün toplamı, en altta son 24 saat. Pencere 1180 × 752 açılır, 460 × 560'a kadar küçülür; dar pencerede bölümler alt alta gelir. Kapatınca program tepside kalır.
 
 Görünen sayfası aynı 30 saniyeyi aynı ölçekle iki yanda çizer. Sol yan bilerek tek renktir; sağda her sitenin kendi rengi vardır. Karşıtlığı renk ve iki büyük sayı anlatır, açıklama yazısı değil (ADR-0017).
+
+Harita sayfasında solda programlar, sağda bütün dünya durur. Her programın bir rengi vardır; çizgisi sunucudan bağlandığı yere gider ve yalnız veri akarken ışık taşır. Küre bağlantıların olduğu yana kendi döner; elle çevrilince kullanıcıya bırakır. Gündüz yüzü ve bulutlar ilk sayfadakinden koyudur, çünkü burada çizgiler ve adlar okunmalıdır. Yeri bilinmeyen ya da sınamadan geçmeyen bağlantı küreye konmaz, listede yazılır (ADR-0018).
 
 Sunucu bilgileri ve ekranın açılamadığı durum için sade Win32 penceresi durur; renkleri `ui.rs` içindedir.
 
@@ -49,4 +51,4 @@ Sade, kısa, "sen" diliyle. Hata metni ne olduğunu ve ne yapılacağını tek c
 
 ## 8. Kaynaklar
 
-Dünya ve gece ışıkları NASA, sınırlar Natural Earth, bulutlar EUMETSAT verisinden. Atıflar Ayarlar sayfasındadır; lisanslar `screen/LICENSES.txt` içindedir.
+Dünya ve gece ışıkları NASA, sınırlar Natural Earth, bulutlar EUMETSAT verisinden, bağlantıların yeri DB-IP'den. Atıflar Ayarlar sayfasındadır; lisanslar `screen/LICENSES.txt` içindedir.

@@ -1,6 +1,7 @@
 //! Perde tunnel relay.
 
 pub mod auth;
+pub mod places;
 pub mod relay;
 pub mod server;
 

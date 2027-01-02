@@ -1,0 +1,10 @@
+[Unit]
+Description=Perde: monthly database of places
+
+[Timer]
+OnCalendar=*-*-03 04:20:00 UTC
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

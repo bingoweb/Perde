@@ -3,6 +3,7 @@
 import { TEXT, duration } from './texts.js';
 import { isInFront, onBeat } from './beat.js';
 import { createEarth } from './earth.js';
+import { createMap } from './map.js';
 import { createSides } from './sides.js';
 
 const $ = (id) => document.getElementById(id);
@@ -21,6 +22,7 @@ const MARKS = {
 const ICONS = {
   protection: 'M12 3l7.5 2.7v5.7c0 4.6-3.2 7.8-7.5 9.6-4.3-1.8-7.5-5-7.5-9.6V5.7z',
   sides: 'M12 4v16M3.5 8h5M3.5 12h5M3.5 16h5M15.5 8h5M15.5 12h3M15.5 16h4',
+  map: 'M3.5 12a8.5 8.5 0 1 0 17 0a8.5 8.5 0 1 0-17 0M3.5 12h17M12 3.5c5 4.700 5 12.300 0 17c-5-4.700-5-12.300 0-17',
   activity: 'M5 20V11M12 20V4M19 20v-6',
   settings: 'M4 7h9M19 7h1M4 17h1M11 17h9M13.4 7a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0-5.2 0M5.4 17a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0-5.2 0',
 };
@@ -63,7 +65,16 @@ const clock = (seconds) =>
 
 // ---- Pages
 
-const sides = createSides({ make, setText, number, ask, still });
+/** What was moved, in the unit that fits. */
+function size(bytes) {
+  if (bytes < 1e6) return `${number(Math.max(1, Math.round(bytes / 1e3)), 0)} KB`;
+  if (bytes < 1e9) return `${number(bytes / 1e6, bytes < 1e7 ? 1 : 0)} MB`;
+  return `${number(bytes / 1e9, 1)} GB`;
+}
+
+const parts = { make, setText, number, size, ask, still };
+const sides = createSides(parts);
+const map = createMap(parts);
 
 function setPage(name) {
   for (const page of Object.keys(TEXT.nav)) $(page).hidden = page !== name;
@@ -73,6 +84,7 @@ function setPage(name) {
   }
   earth?.setVisible(name === 'protection');
   sides.setVisible(name === 'sides');
+  map.setVisible(name === 'map');
   if (name === 'protection') drawChart();
   if (name === 'activity') drawWeek();
 }
@@ -111,6 +123,7 @@ function setState(state, kill, problem) {
   $('mark').setAttribute('d', MARKS[state]);
   earth?.setState(state);
   sides.setState(state);
+  map.setState(state);
 }
 
 function fact(label) {
@@ -366,6 +379,10 @@ write('#pair > :last-child h2', TEXT.sides.real);
 write('#pair h3', TEXT.sides.sample);
 write('#seenFailed', TEXT.sides.failed);
 write('#axis', TEXT.sides.axis);
+write('#map h1', TEXT.map.title);
+write('#mapMeaning', TEXT.map.meaning);
+write('#credit span', TEXT.map.credit);
+write('#credit a', TEXT.map.source);
 write('#activity h1', TEXT.activity);
 write('#week div:first-child h2', TEXT.blocked);
 write('#week > div:last-child h2', TEXT.weekData);
@@ -404,6 +421,7 @@ function takeAll(message) {
   setText($('version'), TEXT.version(message.version));
   drawEvents(message.events);
   earth?.setPlaces(places);
+  map.setPlaces(places);
 }
 
 let second = 0;
@@ -430,8 +448,11 @@ function take(message) {
   if (message.t === 'all') takeAll(message);
   else if (message.t === 'live') takeLive(message);
   else if (message.t === 'sides') sides.take(message);
+  else if (message.t === 'map') map.take(message);
   else if (message.t === 'clouds') {
-    earth?.setClouds(`clouds.jpg?${message.at}`);
+    const url = `clouds.jpg?${message.at}`;
+    earth?.setClouds(url);
+    map.setClouds(url);
     setText($('sources'), `${TEXT.sources} ${TEXT.clouds(clock(message.at))}`);
   }
 }

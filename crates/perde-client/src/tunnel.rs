@@ -5,6 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use perde_core::exchange::{NONCE_LEN, Offer};
 use perde_core::flow;
 use perde_core::frame::{Frame, FrameKind, open_payload};
+use perde_core::origin::Origin;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -642,7 +643,9 @@ pub(crate) enum Command {
     Shutdown,
 }
 
-type OpenWaiters = Mutex<HashMap<u32, oneshot::Sender<Result<(), String>>>>;
+/// What the relay says to an Open frame: where the target answered from, or why not.
+type OpenAnswer = Result<Option<Origin>, String>;
+type OpenWaiters = Mutex<HashMap<u32, oneshot::Sender<OpenAnswer>>>;
 type DnsWaiters = Mutex<HashMap<u32, oneshot::Sender<Vec<u8>>>>;
 type StreamSenders = Mutex<HashMap<u32, mpsc::Sender<Vec<u8>>>>;
 
@@ -941,6 +944,7 @@ impl Tunnel {
             urgent_tx: self.urgent_tx.clone(),
             data_rx,
             opening: Some(wait_rx),
+            origin: None,
             refused: None,
             counters: Arc::clone(&self.counters),
             data_frames: AtomicU32::new(0),
@@ -1007,7 +1011,8 @@ pub struct TcpStreamHandle {
     urgent_tx: mpsc::Sender<Command>,
     data_rx: mpsc::Receiver<Vec<u8>>,
     /// The relay's answer to the Open frame, until it has arrived.
-    opening: Option<oneshot::Receiver<Result<(), String>>>,
+    opening: Option<oneshot::Receiver<OpenAnswer>>,
+    origin: Option<Origin>,
     refused: Option<String>,
     counters: Arc<Counters>,
     data_frames: AtomicU32,
@@ -1070,7 +1075,10 @@ impl TcpStreamHandle {
         let answer = waiter.await;
         self.opening = None;
         match answer {
-            Ok(Ok(())) => true,
+            Ok(Ok(origin)) => {
+                self.origin = origin;
+                true
+            }
             Ok(Err(reason)) => {
                 self.refused = Some(reason);
                 false
@@ -1083,6 +1091,11 @@ impl TcpStreamHandle {
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.opening.is_none() && self.refused.is_none()
+    }
+
+    /// Where the target answered from, once it is reached and if the relay says it.
+    pub fn take_origin(&mut self) -> Option<Origin> {
+        self.origin.take()
     }
 
     /// Why the relay could not reach the target, if it could not.
@@ -1340,7 +1353,7 @@ where
                         .expect("open waiters lock")
                         .remove(&frame.stream_id)
                     {
-                        let _ = waiter.send(Ok(()));
+                        let _ = waiter.send(Ok(Origin::from_bytes(&frame.payload)));
                     }
                 }
                 FrameKind::OpenError => {
@@ -1487,6 +1500,7 @@ mod tests {
             cmd_tx,
             data_rx: mpsc::channel(64).1,
             opening: None,
+            origin: None,
             refused: None,
             counters: Arc::new(Counters::new()),
             data_frames: AtomicU32::new(0),

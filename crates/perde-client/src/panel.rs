@@ -19,6 +19,8 @@ pub enum Command {
     AutoStart(bool),
     /// The page with both sides is open, or no longer.
     Compare(bool),
+    /// The same for the map.
+    Map(bool),
     /// Open the form with the server address and the token, which the screen never sees.
     Server,
 }
@@ -34,6 +36,7 @@ pub fn parse(line: &str) -> Option<Command> {
         "kill" => Command::KillSwitch(on()?),
         "auto" => Command::AutoStart(on()?),
         "compare" => Command::Compare(on()?),
+        "map" => Command::Map(on()?),
         "server" => Command::Server,
         _ => return None,
     })
@@ -442,6 +445,7 @@ mod tests {
                 Some(Command::AutoStart(false)),
             ),
             (r#"{"c":"compare","on":true}"#, Some(Command::Compare(true))),
+            (r#"{"c":"map","on":false}"#, Some(Command::Map(false))),
             (r#"{"c":"server"}"#, Some(Command::Server)),
             (r#"{"c":"kill"}"#, None),
             (r#"{"c":"kill","on":"no"}"#, None),

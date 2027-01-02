@@ -1,6 +1,7 @@
 // The same traffic twice: as the provider sees it, and as it was. Both sides are
 // measured by the program and drawn to one scale; nothing is kept beyond half a minute.
 import { onBeat } from './beat.js';
+import { createColours } from './colours.js';
 import { TEXT } from './texts.js';
 
 /** Time that one message stands for, and how many are visible. */
@@ -8,11 +9,9 @@ const STEP = 200;
 const STEPS = 150;
 const SPAN = STEP * STEPS;
 const LISTED = 5;
-const COLOURS = ['#4c9dff', '#35d0c4', '#b58cff', '#ffbd5c', '#ff8fa3', '#8bd450', '#e6a06b', '#5cc8ff', '#f2e35c', '#e07be0', '#59d9a0', '#c9b79c', '#ff7a59', '#9fb4ff', '#a3d9d0', '#d98880'];
-const OTHER = '#5d7186';
 const PLAIN = '#7f92a6';
 
-export function createSides({ make, setText, number, ask, still }) {
+export function createSides({ make, setText, number, size, ask, still }) {
   const $ = (id) => document.getElementById(id);
   const canvases = [$('seenTrace'), $('realTrace')];
   let steps = [];
@@ -26,12 +25,7 @@ export function createSides({ make, setText, number, ask, still }) {
   /** Names, addresses and sites of the last half minute, each with its last sign. */
   const names = new Map();
   const peers = new Map();
-  const colours = new Map();
-
-  function size(bytes) {
-    if (bytes < 1e6) return `${number(Math.max(1, Math.round(bytes / 1e3)), 0)} KB`;
-    return `${number(bytes / 1e6, bytes < 1e7 ? 1 : 0)} MB`;
-  }
+  const colours = createColours();
 
   const fact = (list, label) => {
     const value = make('dd');
@@ -42,16 +36,6 @@ export function createSides({ make, setText, number, ask, still }) {
   const peerCount = fact('seenFacts', TEXT.sides.peers);
   const siteCount = fact('realFacts', TEXT.sides.sites);
   const openCount = fact('realFacts', TEXT.sides.links);
-
-  /** A site keeps its colour for as long as it is on the screen. */
-  function colourOf(site) {
-    if (site === null) return OTHER;
-    if (!colours.has(site)) {
-      const used = new Set(colours.values());
-      colours.set(site, COLOURS.find((colour) => !used.has(colour)) ?? OTHER);
-    }
-    return colours.get(site);
-  }
 
   function draw() {
     const [width, height] = [canvases[0].parentElement.clientWidth, canvases[0].parentElement.clientHeight];
@@ -96,7 +80,7 @@ export function createSides({ make, setText, number, ask, still }) {
           }
         };
         if (side === 0) column(seen, [[PLAIN, seen.down, seen.up]]);
-        else column(real, real.sites.map(([site, down, up]) => [colourOf(site), down, up]));
+        else column(real, real.sites.map(([site, down, up]) => [colours.of(site), down, up]));
       });
     });
     move();
@@ -130,12 +114,12 @@ export function createSides({ make, setText, number, ask, still }) {
     for (const { real } of steps) {
       for (const [site, down, up] of real.sites) sums.set(site, (sums.get(site) ?? 0) + down + up);
     }
-    for (const site of colours.keys()) if (!sums.has(site)) colours.delete(site);
+    colours.keep(sums);
     const sites = [...sums].filter(([, bytes]) => bytes > 0).sort((a, b) => b[1] - a[1]);
     $('realList').replaceChildren(
       ...sites.slice(0, LISTED).map(([site, bytes]) => {
         const dot = make('i');
-        dot.style.background = colourOf(site);
+        dot.style.background = colours.of(site);
         return make('li', '', dot, make('span', '', site ?? TEXT.sides.unnamed), make('b', '', size(bytes)));
       }),
     );
@@ -149,7 +133,7 @@ export function createSides({ make, setText, number, ask, still }) {
   function clear() {
     steps = [];
     open = 0;
-    for (const kept of [names, peers, colours]) kept.clear();
+    for (const kept of [names, peers]) kept.clear();
     lists();
     draw();
   }

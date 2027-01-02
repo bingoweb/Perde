@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::health::TrafficHealth;
 use crate::history::{self, History, Totals};
 use crate::killswitch::{self, KillSwitch};
+use crate::map::Map;
 use crate::model::{ConnectionState, Event, Model};
 use crate::sides::{Inside, Look};
 use crate::standby::{self, Standby};
@@ -156,6 +157,7 @@ pub struct App {
     /// What the programs send through the tunnel, for the page that shows it.
     inside: Arc<Inside>,
     look: Option<Look>,
+    map: Option<Map>,
     /// Set by the update check once a newer release is downloaded.
     update_staged: Arc<AtomicBool>,
     history: History,
@@ -200,6 +202,7 @@ impl App {
             traffic: None,
             inside: Arc::default(),
             look: None,
+            map: None,
             update_staged: Arc::default(),
             history: history::load(
                 &history::path(),
@@ -300,8 +303,36 @@ impl App {
     /// Start or end comparing what the provider sees with what really happens.
     pub fn compare(&mut self, on: bool) {
         if on != self.look.is_some() {
-            self.look = on.then(|| Look::open(&self.inside));
+            // Both read the same counters, so one ends before the other begins.
+            self.look = None;
+            if on {
+                self.map = None;
+                self.look = Some(Look::open(&self.inside));
+            }
         }
+    }
+
+    /// Start or end following which program talks to which place.
+    pub fn follow_map(&mut self, on: bool) {
+        if on != self.map.is_some() {
+            self.map = None;
+            if on {
+                self.look = None;
+                self.map = Some(Map::open(&self.inside, &self.config.places));
+            }
+        }
+    }
+
+    /// Programs and places since the map was opened, while it is.
+    #[must_use]
+    pub fn mapped(&mut self) -> Option<String> {
+        Some(self.map.as_mut()?.message(&self.dns_cache))
+    }
+
+    /// Nobody is looking any more.
+    pub fn stop_looking(&mut self) {
+        self.look = None;
+        self.map = None;
     }
 
     /// What happened on both sides since the last call, while someone compares.

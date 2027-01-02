@@ -7,11 +7,12 @@
 
 use crate::bridge::DnsCache;
 use crate::capture::Tap;
+use perde_core::origin::Origin;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Different addresses and names kept between two looks.
 const MAX_KINDS: usize = 256;
@@ -352,10 +353,23 @@ impl Outside {
 /// One connection of a program through the tunnel.
 #[derive(Debug)]
 pub struct Link {
-    ip: IpAddr,
-    name: OnceLock<String>,
+    pub(crate) ip: IpAddr,
+    /// The port on the side of the program.
+    pub(crate) port: u16,
+    pub(crate) name: OnceLock<String>,
+    /// Asked for only while the map is open; None inside when Windows cannot tell.
+    pub(crate) program: OnceLock<Option<String>>,
+    pub(crate) origin: OnceLock<Origin>,
     down: AtomicU64,
     up: AtomicU64,
+}
+
+impl Link {
+    /// Bytes down and up since the last call.
+    pub(crate) fn take(&self) -> (u64, u64) {
+        let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
+        (take(&self.down), take(&self.up))
+    }
 }
 
 /// The connections that the bridge carries. Kept in memory only, and forgotten with
@@ -367,6 +381,8 @@ pub struct Inside {
     /// Ended since the last look; filled only while someone looks.
     ended: Mutex<Vec<Arc<Link>>>,
     watched: AtomicBool,
+    /// Who finds out the program of a connection, while the map is open.
+    naming: Mutex<Option<mpsc::Sender<Arc<Link>>>>,
 }
 
 /// Follows one connection for as long as it lasts.
@@ -380,11 +396,14 @@ pub struct Follow {
 
 impl Inside {
     #[must_use]
-    pub fn follow(self: &Arc<Self>, ip: IpAddr) -> Follow {
+    pub fn follow(self: &Arc<Self>, ip: IpAddr, port: u16) -> Follow {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let link = Arc::new(Link {
             ip,
+            port,
             name: OnceLock::new(),
+            program: OnceLock::new(),
+            origin: OnceLock::new(),
             down: AtomicU64::new(0),
             up: AtomicU64::new(0),
         });
@@ -392,6 +411,9 @@ impl Inside {
             .lock()
             .expect("links")
             .insert(id, Arc::clone(&link));
+        if let Some(naming) = &*self.naming.lock().expect("naming") {
+            let _ = naming.send(Arc::clone(&link));
+        }
         Follow {
             inside: Arc::clone(self),
             id,
@@ -401,29 +423,51 @@ impl Inside {
     }
 
     /// Start or end looking. What moved before does not count.
-    fn watch(&self, on: bool) {
+    pub(crate) fn watch(&self, on: bool) {
         self.watched.store(on, Ordering::Relaxed);
         self.ended.lock().expect("ended").clear();
         for link in self.links.lock().expect("links").values() {
-            link.down.store(0, Ordering::Relaxed);
-            link.up.store(0, Ordering::Relaxed);
+            link.take();
         }
     }
 
-    /// Bytes of each site since the last look; the name is missing where neither the
-    /// program nor its DNS questions tell it for certain.
-    fn message(&self, cache: &Mutex<DnsCache>) -> Value {
+    /// From now on tell `naming` of every connection, beginning with those that are open.
+    pub(crate) fn name_with(&self, naming: Option<mpsc::Sender<Arc<Link>>>) {
+        // Set first: one that comes in between is told of twice, not missed.
+        self.naming.lock().expect("naming").clone_from(&naming);
+        let Some(naming) = naming else { return };
+        for link in self.links.lock().expect("links").values() {
+            let _ = naming.send(Arc::clone(link));
+        }
+    }
+
+    /// Every connection since the last call; so many at the front are still open.
+    pub(crate) fn links(&self) -> (Vec<Arc<Link>>, usize) {
         let mut links: Vec<_> = {
             let links = self.links.lock().expect("links");
             links.values().cloned().collect()
         };
         let open = links.len();
         links.append(&mut self.ended.lock().expect("ended"));
+        (links, open)
+    }
+
+    /// Give back an ended connection that cannot be counted yet.
+    pub(crate) fn look_again(&self, link: Arc<Link>) {
+        let mut ended = self.ended.lock().expect("ended");
+        if ended.len() < MAX_KINDS {
+            ended.push(link);
+        }
+    }
+
+    /// Bytes of each site since the last look; the name is missing where neither the
+    /// program nor its DNS questions tell it for certain.
+    fn message(&self, cache: &Mutex<DnsCache>) -> Value {
+        let (links, open) = self.links();
         let moved: Vec<_> = links
             .iter()
             .map(|link| {
-                let down = link.down.swap(0, Ordering::Relaxed);
-                let up = link.up.swap(0, Ordering::Relaxed);
+                let (down, up) = link.take();
                 (link, down, up)
             })
             .filter(|(_, down, up)| down + up > 0)
@@ -461,6 +505,18 @@ impl Inside {
 }
 
 impl Follow {
+    /// The relay has reached the target.
+    pub fn reached(&self, origin: Option<Origin>) {
+        if let Some(origin) = origin {
+            let _ = self.link.origin.set(origin);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link(&self) -> &Link {
+        &self.link
+    }
+
     /// The program sent something.
     pub fn sent(&mut self, bytes: &[u8]) {
         self.link
@@ -746,16 +802,16 @@ mod tests {
     fn bytes_are_counted_by_site_while_someone_looks() {
         let inside = Arc::<Inside>::default();
         let cache = Mutex::new(DnsCache::new());
-        let mut early = inside.follow([1, 2, 3, 4].into());
+        let mut early = inside.follow([1, 2, 3, 4].into(), 1);
         early.sent(&records(&hello(Some("www.example.com")), 5_000));
         early.received(9_000);
         let look = Look::inside_only(&inside);
         early.received(500);
         {
-            let mut short = inside.follow([5, 6, 7, 8].into());
+            let mut short = inside.follow([5, 6, 7, 8].into(), 2);
             short.sent(b"GET / HTTP/1.1\r\nHost: img.example.com\r\n\r\n");
             short.received(100);
-            let unknown = inside.follow([9, 9, 9, 9].into());
+            let unknown = inside.follow([9, 9, 9, 9].into(), 3);
             unknown.received(7);
         }
         let value: Value = serde_json::from_str(&look.message(None, &cache)).unwrap();

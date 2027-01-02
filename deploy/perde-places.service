@@ -1,0 +1,27 @@
+[Unit]
+Description=Perde: monthly database of places
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=perde
+Group=perde
+ExecStart=/usr/local/lib/perde/perde-places.sh
+Nice=10
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/perde
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+MemoryMax=256M

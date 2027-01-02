@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod exchange;
 pub mod flow;
 pub mod frame;
+pub mod origin;
 
 /// Display name of the product.
 pub const APP_NAME: &str = "Perde";

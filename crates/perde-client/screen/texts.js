@@ -1,6 +1,6 @@
 // Every text of the screen. The rest of the program keeps its own in src/text.rs.
 export const TEXT = {
-  nav: { protection: 'Koruma', sides: 'Görünen', activity: 'Etkinlik', settings: 'Ayarlar' },
+  nav: { protection: 'Koruma', sides: 'Görünen', map: 'Harita', activity: 'Etkinlik', settings: 'Ayarlar' },
   state: {
     on: ['İnternetin korunuyor', 'İnternet sağlayıcın girdiğin siteleri göremiyor.', 'Korumayı kapat'],
     wait: ['Koruma açılıyor', 'Birkaç saniye sürer.', 'Vazgeç'],
@@ -48,6 +48,22 @@ export const TEXT = {
     off: 'Koruma kapalı. Perde trafiğini taşımadığı için burası boş; soldaki her şey açıkta.',
     failed: 'Ağ kartı dinlenemedi. Perde’yi yeniden başlatmayı dene.',
     axis: 'Son 30 saniye. Çizginin üstü indirme, altı yükleme.',
+  },
+  map: {
+    title: 'Kim nereye bağlanıyor',
+    meaning: 'Programlarının şu anda dünyada bağlandığı yerler. Bu sayfayı açtığından beri ölçülüyor, hiçbir yere kaydedilmiyor.',
+    programs: 'Program',
+    countries: 'Ülke',
+    links: 'Açık bağlantı',
+    unknown: 'Bilinmeyen program',
+    nowhere: 'Yeri bilinmiyor',
+    near: (server, km) => (server ? `${server} yakını, sunucundan en çok ${km} km` : `Sunucundan en çok ${km} km`),
+    nearShort: (server) => (server ? `${server} yakını` : 'Sunucunun yakını'),
+    more: (count) => `ve ${count} ülke daha`,
+    quiet: 'Şu anda bağlantı yok. Bir program internete çıkınca burada belirir.',
+    off: 'Koruma kapalı. Perde trafiğini taşımadığı için bağlantıları burada göremezsin.',
+    credit: 'Yerler yaklaşıktır: adres kaydından bulunur, yanıt süresiyle sınanır.',
+    source: 'IP Geolocation by DB-IP',
   },
   activity: 'Son 7 gün',
   weekData: 'Kullanılan internet, GB',

@@ -1,6 +1,7 @@
 //! Perde relay binary.
 
 use perde_relay::{AppState, DEFAULT_BIND, RelayConfig, router};
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
@@ -19,10 +20,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let state = AppState::new(config);
+    tokio::spawn(Arc::clone(&state.places).keep());
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    if let Err(err) = axum::serve(listener, router(AppState::new(config)))
+    if let Err(err) = axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await
     {

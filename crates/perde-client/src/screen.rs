@@ -32,11 +32,17 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "screen.css" => file!("screen.css", "text/css; charset=utf-8"),
         "screen.js" => file!("screen.js", "text/javascript; charset=utf-8"),
         "beat.js" => file!("beat.js", "text/javascript; charset=utf-8"),
+        "colours.js" => file!("colours.js", "text/javascript; charset=utf-8"),
+        "globe.js" => file!("globe.js", "text/javascript; charset=utf-8"),
+        "map.js" => file!("map.js", "text/javascript; charset=utf-8"),
         "sides.js" => file!("sides.js", "text/javascript; charset=utf-8"),
         "earth.js" => file!("earth.js", "text/javascript; charset=utf-8"),
         "texts.js" => file!("texts.js", "text/javascript; charset=utf-8"),
         "three.module.min.js" => file!("three.module.min.js", "text/javascript; charset=utf-8"),
         "borders.bin" => file!("borders.bin", "application/octet-stream"),
+        "world.bin" => file!("world.bin", "application/octet-stream"),
+        "world.jpg" => file!("world.jpg", "image/jpeg"),
+        "world.png" => file!("world.png", "image/png"),
         "day.jpg" => file!("day.jpg", "image/jpeg"),
         "maps.png" => file!("maps.png", "image/png"),
         "plex.woff2" => file!("plex.woff2", "font/woff2"),
@@ -51,6 +57,10 @@ pub fn page_path(url: &str) -> Option<&str> {
     let path = url.strip_prefix(ORIGIN)?;
     Some(path.split(['?', '#']).next().unwrap_or(path))
 }
+
+/// The one address that a click on the page opens, in the browser of the user: the source
+/// of the places on the map wants to be named with a link.
+pub const CREDIT: &str = "https://db-ip.com/";
 
 /// The page loads nothing but its own files.
 pub fn headers(kind: &str) -> String {
@@ -157,6 +167,7 @@ mod platform {
         AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
         GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
         GetForegroundWindow, GetMessageW, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MSG,
@@ -511,6 +522,22 @@ mod platform {
         }
     }
 
+    /// This process has the rights of an ordinary program, and so gets the browser.
+    fn open_credit() {
+        let (verb, address) = (wide("open"), wide(CREDIT));
+        // SAFETY: both texts end with a zero and live until the call is over.
+        unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                address.as_ptr(),
+                null(),
+                null(),
+                SW_SHOW,
+            );
+        }
+    }
+
     /// Everything of a browser that this page does not need is off.
     unsafe fn lock_down(page: &ICoreWebView2) -> windows_com::core::Result<()> {
         // SAFETY: see start_browser.
@@ -551,7 +578,14 @@ mod platform {
             )?;
             page.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
-                    args.map_or(Ok(()), |args| args.SetHandled(true))
+                    let Some(args) = args else { return Ok(()) };
+                    args.SetHandled(true)?;
+                    let mut url = PWSTR::null();
+                    args.Uri(&raw mut url)?;
+                    if take_pwstr(url) == CREDIT {
+                        open_credit();
+                    }
+                    Ok(())
                 })),
                 &raw mut token,
             )?;
@@ -797,7 +831,10 @@ mod tests {
             "screen.css",
             "screen.js",
             "beat.js",
+            "colours.js",
             "earth.js",
+            "globe.js",
+            "map.js",
             "sides.js",
             "texts.js",
         ]
@@ -818,6 +855,13 @@ mod tests {
             }
         }
         assert!(named >= 10, "{named}");
+    }
+
+    #[test]
+    fn the_source_of_the_places_is_named_with_its_link() {
+        let (page, _) = asset("").expect("page");
+        let link = format!(r#"<a href="{CREDIT}""#);
+        assert!(std::str::from_utf8(page).expect("text").contains(&link));
     }
 
     #[test]
