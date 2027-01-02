@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod exchange;
 pub mod flow;
 pub mod frame;
+pub mod mould;
 pub mod origin;
 
 /// Display name of the product.

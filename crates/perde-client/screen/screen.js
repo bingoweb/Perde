@@ -392,13 +392,13 @@ write('#sources', TEXT.sources);
 write('#serverForm', TEXT.form[2]);
 $('chart').setAttribute('aria-label', TEXT.speed);
 $('strip').setAttribute('aria-label', TEXT.last24);
-[TEXT.kill, TEXT.auto, TEXT.form].forEach(([title, meaning], i) => {
+[TEXT.kill, TEXT.shape, TEXT.auto, TEXT.form].forEach(([title, meaning], i) => {
   document.querySelectorAll('#settings label > span, #settings .row > span')[i].append(title, make('small', '', meaning));
 });
 
 $('power').onclick = () => ask({ c: 'toggle' });
 $('serverForm').onclick = () => ask({ c: 'server' });
-for (const name of ['kill', 'auto']) {
+for (const name of ['kill', 'shape', 'auto']) {
   // The switch moves only when the program has done it.
   $(name).onclick = (event) => {
     event.preventDefault();
@@ -431,7 +431,7 @@ function takeLive(message) {
   live = message;
   if (message.slot) remember(message.slot);
   setState(message.state, message.kill, message.problem);
-  for (const name of ['kill', 'auto']) $(name).checked = message[name];
+  for (const name of ['kill', 'shape', 'auto']) $(name).checked = message[name];
   earth?.setFlow(message.speed[0] + message.speed[1]);
   if (document.hidden) return;
   drawFacts();

@@ -79,6 +79,7 @@ export const TEXT = {
   },
   settings: 'Ayarlar',
   kill: ['Bağlantı koparsa interneti durdur', 'Koruma geri gelene kadar hiçbir şey açıkta gönderilmez.'],
+  shape: ['Trafiğin izini gizle', 'Şifreli trafiğin boyundan ve zamanından hangi siteye girdiğini tahmin etmeyi zorlaştırır. Yaklaşık beş kat internet harcar, büyük sayfaları biraz geciktirir. Kotalı bağlantıda açma.'],
   auto: ['Windows açılınca başlat', 'Perde kendiliğinden bağlanır.'],
   form: ['Sunucu bilgileri', 'Günlük kullanımda değiştirmen gerekmez.', 'Aç'],
   version: (number) => `Perde ${number}. Yeni sürümler kendiliğinden kurulur.`,

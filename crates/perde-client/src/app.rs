@@ -225,6 +225,9 @@ impl App {
             && (self.config.server_url != config.server_url || self.config.token != config.token);
         self.kill_switch.set_enabled(config.kill_switch);
         self.config = config;
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.set_shape(self.config.shape);
+        }
         if reconnect {
             // The connection stays wanted: block first, then drop the old tunnel.
             self.model.apply(Event::DisconnectRequested);
@@ -771,6 +774,7 @@ impl App {
     /// caller, which fails the connection instead of leaking traffic unproxied.
     fn start_traffic(&mut self, tunnel: Arc<Tunnel>) -> Result<(), TrafficError> {
         self.stop_traffic();
+        tunnel.set_shape(self.config.shape);
         #[cfg(test)]
         if crate::trace::active() {
             crate::trace::note("start");

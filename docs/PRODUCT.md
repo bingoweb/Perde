@@ -48,6 +48,7 @@ Tipik gün: bilgisayar açılır; Perde tepsi simgesi görünür ve tünel kısa
 - Koruma açıkken ve ekran görünürken bulut görüntüsü üç saatte bir açık bir kaynaktan tünel üzerinden alınır; istekte kişisel bilgi yoktur.
 - Üçüncü taraf hizmet: yalnızca Cloudflare (dış TLS ucu) ve mevcut Hostinger VPS. Dış TLS Cloudflare'de sonlanır; istemci ile relay arasındaki içerik ayrıca uçtan uca (ChaCha20-Poly1305; anahtar her bağlantıda X25519 ve ML-KEM-768 ile yeniden üretilir, token ile doğrulanır, ADR-0016) şifrelenir. Cloudflare ve ağ yolu yalnızca şifreli metni, çerçeve boyunu ve zamanı görür (ADR-0007). ISS bir Cloudflare adresine TLS 1.3 bağlantısını, `cloudflare-ech.com` adını ve paket boyu/zamanını görür; ECH kullanılamazsa `perde.taylansoylu.tech` adı da görülebilir (ADR-0014).
 - Bağlantıların yerini sunucudaki veritabanı kopyası söyler; hiçbir adres dışarı sorulmaz. Sunucu bu dosyayı ayda bir DB-IP'den indirir (ADR-0018).
+- "Trafiğin izini gizle" açıkken paket boyu ve zamanı da siteyi kolayca ele vermez; kapalıyken verir (ADR-0019).
 - DNS sorgularını sunucudaki Unbound çözer, kaydetmez ve bilinen izleme adlarını engeller. Yalnız Unbound çalışmıyorken sorgular Quad9'a TLS ile gider (ADR-0014).
 - Kapsam: yalnız TCP 80/443 ve DNS (UDP/TCP 53). Perde çalışırken HTTP/3 (QUIC, UDP 443) engellenir ve tarayıcılar TCP 443 üzerinden tünele devam eder. Relay adı ilk bağlantıda sistem DNS'i yerine DoH (1.1.1.1) ile çözülür (ADR-0007).
 

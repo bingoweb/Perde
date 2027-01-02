@@ -314,7 +314,16 @@ async fn early_data_reaches_the_target_and_a_refusal_ends_the_stream() {
 /// More than any window, in both directions, with small requests in between.
 #[tokio::test]
 async fn large_transfers_arrive_whole_with_flow_control() {
-    const SIZE: usize = 8 * 1024 * 1024;
+    large_transfers(8 * 1024 * 1024, false).await;
+}
+
+/// The same poured into a mould, which is taken away and put back on the way.
+#[tokio::test]
+async fn large_transfers_arrive_whole_in_a_mould() {
+    large_transfers(8 * 1024 * 1024, true).await;
+}
+
+async fn large_transfers(size: usize, shape: bool) {
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = echo.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -335,8 +344,8 @@ async fn large_transfers_arrive_whole_with_flow_control() {
     let block: Vec<u8> = (0..=255).cycle().take(32 * 1024).collect();
     let transfer = async {
         let (mut sent, mut received) = (0, 0);
-        while received < SIZE {
-            if sent < SIZE && sent - received < 2 * 1024 * 1024 {
+        while received < size {
+            if sent < size && sent - received < 2 * 1024 * 1024 {
                 large.send(&block).await.unwrap();
                 sent += block.len();
                 continue;
@@ -349,7 +358,8 @@ async fn large_transfers_arrive_whole_with_flow_control() {
         }
     };
     let small = async {
-        for _ in 0..20 {
+        for round in 0..20 {
+            tunnel.set_shape(shape && round % 8 != 7);
             let mut stream = tunnel.open_early("127.0.0.1", port).await.unwrap();
             stream.send(b"ping").await.unwrap();
             assert_eq!(stream.recv().await.as_deref(), Some(&b"ping"[..]));
@@ -409,4 +419,63 @@ async fn udp_dns_then_tcp_stream_over_the_encrypted_tunnel() {
     assert_eq!(chunk, b"hello");
     stream.finish_writing().await;
     tunnel.close();
+}
+
+/// What the relay sends in a mould on the real connection: the same amount all the time,
+/// whatever the page is, and nothing of it counted as traffic of the user.
+#[tokio::test]
+async fn a_small_page_and_a_larger_one_look_alike() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = target.accept().await {
+            let kilobytes = stream.read_u16().await.unwrap_or_default();
+            let _ = stream
+                .write_all(&vec![1; usize::from(kilobytes) * 1024])
+                .await;
+        }
+    });
+    let relay = start_relay("tok", "127.0.0.1:1".parse().unwrap(), port).await;
+    let mut amounts = Vec::new();
+    for kilobytes in [20u16, 900] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let relay = TcpStream::connect(relay).await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_relay, mut to_relay) = relay.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_relay).await });
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(read @ 1..) = from_relay.read(&mut buf).await {
+                counted.fetch_add(read, Ordering::Relaxed);
+                if to_client.write_all(&buf[..read]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let tunnel = Tunnel::connect(&format!("ws://{addr}/tunnel"), "tok").await;
+        let tunnel = tunnel.unwrap();
+        tunnel.set_shape(true);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = seen.load(Ordering::Relaxed);
+        let mut page = tunnel.open_early("127.0.0.1", port).await.unwrap();
+        page.send(&kilobytes.to_be_bytes()).await.unwrap();
+        let mut got = 0;
+        while let Some(chunk) = page.recv().await {
+            got += chunk.len();
+        }
+        assert_eq!(got, usize::from(kilobytes) * 1024);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        amounts.push(seen.load(Ordering::Relaxed) - before);
+        assert!(tunnel.stats().received_bytes < got as u64 + 2_000);
+    }
+    let [small, large] = amounts[..] else {
+        unreachable!()
+    };
+    // Four seconds at 2.5 MB/s, and a few cells before and after.
+    assert!((9_900_000..10_200_000).contains(&small), "{small}");
+    assert!(small.abs_diff(large) <= 3 * 4_096, "{small} {large}");
 }

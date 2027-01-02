@@ -17,6 +17,8 @@ pub enum Command {
     Toggle,
     KillSwitch(bool),
     AutoStart(bool),
+    /// Hide the amount and timing of the traffic.
+    Shape(bool),
     /// The page with both sides is open, or no longer.
     Compare(bool),
     /// The same for the map.
@@ -35,6 +37,7 @@ pub fn parse(line: &str) -> Option<Command> {
         "toggle" => Command::Toggle,
         "kill" => Command::KillSwitch(on()?),
         "auto" => Command::AutoStart(on()?),
+        "shape" => Command::Shape(on()?),
         "compare" => Command::Compare(on()?),
         "map" => Command::Map(on()?),
         "server" => Command::Server,
@@ -61,6 +64,7 @@ pub fn live(app: &App) -> String {
     message["problem"] = json!(app.problem());
     message["kill"] = json!(app.config().kill_switch);
     message["auto"] = json!(app.config().auto_start);
+    message["shape"] = json!(app.config().shape);
     message.to_string()
 }
 
@@ -446,6 +450,7 @@ mod tests {
             ),
             (r#"{"c":"compare","on":true}"#, Some(Command::Compare(true))),
             (r#"{"c":"map","on":false}"#, Some(Command::Map(false))),
+            (r#"{"c":"shape","on":true}"#, Some(Command::Shape(true))),
             (r#"{"c":"server"}"#, Some(Command::Server)),
             (r#"{"c":"kill"}"#, None),
             (r#"{"c":"kill","on":"no"}"#, None),

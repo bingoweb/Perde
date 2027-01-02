@@ -216,8 +216,7 @@ function createWorld({ stage, still, server, home }) {
     for (const dot of [...fixed, ...dots.values()]) dot.scale.setScalar(1 / view.zoom ** 0.7);
     wires.render(wireScene, camera);
     dirty = false;
-    if (moving) wake();
-    else if (changing || (flowing && !still.matches)) stop = onBeat(draw);
+    if (moving || changing || (flowing && !still.matches)) stop = onBeat(draw);
   }
 
   function layout() {

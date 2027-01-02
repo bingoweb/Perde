@@ -10,9 +10,11 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
+use futures_util::SinkExt;
 use perde_core::crypto::SessionCipher;
 use perde_core::exchange;
 use perde_core::frame::{Frame, FrameKind, HEADER_LEN, parse_open_payload};
+use perde_core::mould::{self, Mould, Word};
 use perde_core::origin::Origin;
 use perde_core::{FEATURES, HANDSHAKE_VERSION, MAX_PADDING, MAX_PAYLOAD, PROTOCOL_VERSION, flow};
 use std::collections::HashMap;
@@ -194,6 +196,37 @@ async fn send_sealed(
         .is_ok()
 }
 
+/// Send frames in one go, so that the sizes of the single ones do not show.
+async fn deliver(
+    socket: &mut WebSocket,
+    cipher: &mut SessionCipher,
+    flow: &mut flow::Sender,
+    frames: Vec<Frame>,
+) -> bool {
+    for frame in frames {
+        let Ok(bytes) = cipher.seal(&frame) else {
+            return false;
+        };
+        flow.sent(mould::flow_len(&frame), Instant::now());
+        if socket
+            .feed(Message::Binary(Bytes::from(bytes)))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    socket.flush().await.is_ok()
+}
+
+/// What may leave of a frame now: all of it, or what the mould gives out for it.
+fn pour(mould: &mut Option<Mould>, frame: Frame, urgent: bool) -> Vec<Frame> {
+    match mould {
+        Some(mould) => mould.offer(frame, urgent, Instant::now()),
+        None => vec![frame],
+    }
+}
+
 async fn send_report(socket: &mut WebSocket, cipher: &mut SessionCipher, total: u64) -> bool {
     let report = flow::report(total);
     send_sealed(
@@ -276,7 +309,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let mut streams = HashMap::<u32, Option<mpsc::Sender<Vec<u8>>>>::new();
     let mut workers = tokio::task::JoinSet::new();
     let dns_slots = Arc::new(tokio::sync::Semaphore::new(32));
+    // Only for a client that has asked for it.
+    let mut mould = None::<Mould>;
     loop {
+        let tick = mould.as_ref().and_then(Mould::next_tick);
+        let takes_bulk = match &mould {
+            Some(mould) if mould.holds() => mould.has_room(),
+            _ => sender.may_send(),
+        };
         tokio::select! {
             result = workers.join_next(), if !workers.is_empty() => {
                 if result.is_some_and(|r| r.is_err()) { break; }
@@ -351,7 +391,26 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             let _ = tx.send(Frame::new(FrameKind::DnsResponse, id, reply)).await;
                         });
                     }
-                    FrameKind::Pad => {}
+                    FrameKind::Pad => match mould::word(&frame) {
+                        Some(Word::Switch(on)) => {
+                            let mut frames: Vec<_> =
+                                mould.take().into_iter().flat_map(Mould::empty).collect();
+                            if on {
+                                mould = Some(Mould::leading());
+                                frames.push(mould::level(0));
+                            }
+                            if !deliver(&mut socket, &mut cipher, &mut sender, frames).await { break; }
+                        }
+                        Some(Word::Level(_)) => {}
+                        None => {
+                            if let Some(report) = receiver.arrived(mould::flow_len(&frame))
+                                && client_takes_reports
+                                && !send_report(&mut socket, &mut cipher, report).await
+                            {
+                                break;
+                            }
+                        }
+                    },
                     _ => break,
                 }
             }
@@ -359,22 +418,28 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 if reply.kind == FrameKind::OpenError {
                     streams.remove(&reply.stream_id);
                 }
-                if !send_sealed(&mut socket, &mut cipher, reply.kind, reply.stream_id, reply.payload).await { break; }
+                let frames = pour(&mut mould, reply, true);
+                if !deliver(&mut socket, &mut cipher, &mut sender, frames).await { break; }
             }
-            Some(reply) = bulk.recv(), if sender.may_send() => {
+            () = tokio::time::sleep_until(tick.unwrap_or_else(Instant::now).into()), if tick.is_some() => {
+                let Some(mould) = &mut mould else { continue };
+                let frames = mould.tick(sender.may_send(), Instant::now());
+                if !deliver(&mut socket, &mut cipher, &mut sender, frames).await { break; }
+            }
+            Some(reply) = bulk.recv(), if takes_bulk => {
                 // OpenOk was queued before the stream's data and has to leave first.
-                let mut alive = true;
-                while alive && let Ok(first) = urgent.try_recv() {
+                let mut frames = Vec::new();
+                while let Ok(first) = urgent.try_recv() {
                     if first.kind == FrameKind::OpenError {
                         streams.remove(&first.stream_id);
                     }
-                    alive = send_sealed(&mut socket, &mut cipher, first.kind, first.stream_id, first.payload).await;
+                    frames.extend(pour(&mut mould, first, true));
                 }
                 if reply.kind == FrameKind::Close {
                     streams.remove(&reply.stream_id);
                 }
-                sender.sent(reply.payload.len(), Instant::now());
-                if !alive || !send_sealed(&mut socket, &mut cipher, reply.kind, reply.stream_id, reply.payload).await { break; }
+                frames.extend(pour(&mut mould, reply, false));
+                if !deliver(&mut socket, &mut cipher, &mut sender, frames).await { break; }
             }
         }
     }

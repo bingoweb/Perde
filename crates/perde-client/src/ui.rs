@@ -625,6 +625,7 @@ mod platform {
                     token,
                     kill_switch: ui.check_kill,
                     auto_start: ui.check_auto,
+                    shape: ui.app.config().shape,
                     places: ui.app.config().places.clone(),
                 };
                 if let Err(message) = store(&mut ui.app, config) {
@@ -813,6 +814,7 @@ mod platform {
                     switch(|config| config.auto_start = on);
                 }
             }
+            Command::Shape(on) => switch(|config| config.shape = on),
             Command::Compare(on) => {
                 with_ui(|ui| ui.app.compare(on));
             }

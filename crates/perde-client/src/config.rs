@@ -13,6 +13,8 @@ pub struct Config {
     pub kill_switch: bool,
     /// Start Perde with Windows at logon (default on).
     pub auto_start: bool,
+    /// Pour the traffic into a mould (docs/adr/0019). Off unless asked for: it costs data.
+    pub shape: bool,
     /// Places on the globe, for the eye only: `{"home": {"lat", "lon"}, "server":
     /// {"name", "lat", "lon"}}`. Kept as written; the screen checks it.
     pub places: serde_json::Value,
@@ -25,6 +27,7 @@ impl Default for Config {
             token: String::new(),
             kill_switch: true,
             auto_start: true,
+            shape: false,
             places: serde_json::Value::Null,
         }
     }
@@ -44,6 +47,7 @@ impl fmt::Debug for Config {
             )
             .field("kill_switch", &self.kill_switch)
             .field("auto_start", &self.auto_start)
+            .field("shape", &self.shape)
             .finish()
     }
 }
@@ -224,6 +228,10 @@ fn parse(text: &str) -> Option<Config> {
         token,
         kill_switch,
         auto_start,
+        shape: object
+            .get("shape")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         places: object.get("places").cloned().unwrap_or_default(),
     })
 }
@@ -238,6 +246,7 @@ pub fn save_to(path: &Path, config: &Config) -> Result<(), String> {
         "token": config.token,
         "kill_switch": config.kill_switch,
         "auto_start": config.auto_start,
+        "shape": config.shape,
     });
     if !config.places.is_null() {
         body["places"] = config.places.clone();
@@ -299,6 +308,7 @@ mod tests {
         let planted = Config {
             kill_switch: false,
             auto_start: false,
+            shape: false,
             ..stored("wss://elsewhere.example/t", "secret")
         };
         save_to(&user, &planted).unwrap();
@@ -362,6 +372,7 @@ mod tests {
             token: "gizli-anahtar".to_owned(),
             kill_switch: false,
             auto_start: true,
+            shape: true,
             places: serde_json::json!({"server": {"name": "Yer", "lat": 1.5, "lon": 2}}),
         };
         save_to(&path, &config).expect("save");

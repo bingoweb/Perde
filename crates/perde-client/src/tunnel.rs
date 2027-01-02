@@ -5,10 +5,11 @@ use futures_util::{SinkExt, StreamExt};
 use perde_core::exchange::{NONCE_LEN, Offer};
 use perde_core::flow;
 use perde_core::frame::{Frame, FrameKind, open_payload};
+use perde_core::mould::{self, Mould, Word};
 use perde_core::origin::Origin;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -633,11 +634,41 @@ pub(crate) fn idle_tunnel(queue: usize) -> (Tunnel, mpsc::Receiver<Command>) {
             setup: Duration::ZERO,
         },
         pulse: Arc::new(Pulse::new()),
+        shape: Arc::default(),
     };
     (tunnel, cmd_rx)
 }
 
+/// What the writer knows about shaping (`perde_core::mould`).
+#[derive(Debug)]
+struct Shape {
+    wanted: AtomicBool,
+    /// The level that the relay has named last; `UNTOLD` before its first word, which an
+    /// older relay never says.
+    level: AtomicU8,
+}
+
+const UNTOLD: u8 = u8::MAX;
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self {
+            wanted: AtomicBool::new(false),
+            level: AtomicU8::new(UNTOLD),
+        }
+    }
+}
+
+impl Shape {
+    fn level(&self) -> Option<u8> {
+        let level = self.level.load(Ordering::Acquire);
+        (self.wanted.load(Ordering::Acquire) && level != UNTOLD).then_some(level)
+    }
+}
+
 pub(crate) enum Command {
+    /// Ready to leave, past the mould.
+    Frames(Vec<Frame>),
     Frame(Frame),
     Ping,
     Shutdown,
@@ -666,6 +697,7 @@ pub struct Tunnel {
     tls: TlsInfo,
     link: Link,
     pulse: Arc<Pulse>,
+    shape: Arc<Shape>,
 }
 
 /// The network connection a tunnel runs over.
@@ -989,6 +1021,15 @@ impl Tunnel {
         self.closed.load(Ordering::Relaxed)
     }
 
+    /// Hide the amount and timing of the traffic, or stop it. Costs several times the
+    /// data.
+    pub fn set_shape(&self, on: bool) {
+        if self.shape.wanted.swap(on, Ordering::AcqRel) != on {
+            self.shape.level.store(UNTOLD, Ordering::Release);
+            let _ = self.urgent_tx.try_send(Command::Frame(mould::switch(on)));
+        }
+    }
+
     /// Close the tunnel and stop its tasks.
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::Relaxed) {
@@ -1230,6 +1271,8 @@ where
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(BULK_QUEUE);
     let (urgent_tx, mut urgent_rx) = mpsc::channel::<Command>(256);
     let mut receiver = flow::Receiver::default();
+    let shape = Arc::new(Shape::default());
+    let (writer_shape, reader_shape) = (Arc::clone(&shape), Arc::clone(&shape));
     if early_data {
         // Tells the relay that this client reports, so it may limit its transfers.
         let _ = urgent_tx.try_send(Command::Frame(flow::report(receiver.total())));
@@ -1247,13 +1290,29 @@ where
         let mut heartbeat = tokio::time::interval(Duration::from_millis(100));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut held = None;
+        let mut mould = None::<Mould>;
         loop {
             if writer_closed.load(Ordering::Acquire) {
                 break;
             }
             let may_send = writer_flow.lock().expect("flow lock").may_send();
+            let now = Instant::now();
+            let mut frames = Vec::new();
+            match writer_shape.level() {
+                Some(level) => mould
+                    .get_or_insert_with(Mould::following)
+                    .follow(level, now),
+                None => frames.extend(mould.take().into_iter().flat_map(Mould::empty)),
+            }
+            let tick = mould.as_ref().and_then(Mould::next_tick);
+            let takes_bulk = match &mould {
+                Some(mould) if mould.holds() => mould.has_room(),
+                _ => may_send,
+            };
             let due = writer_due.swap(0, Ordering::Relaxed);
-            let command = if due > 0 {
+            let command = if !frames.is_empty() {
+                Command::Frames(frames)
+            } else if due > 0 {
                 Command::Frame(flow::report(due))
             } else if let Ok(urgent) = urgent_rx.try_recv() {
                 urgent
@@ -1268,8 +1327,12 @@ where
                         }
                         Command::Ping
                     }
+                    () = tokio::time::sleep_until(tick.unwrap_or(now).into()), if tick.is_some() => {
+                        let Some(mould) = &mut mould else { continue };
+                        Command::Frames(mould.tick(may_send, Instant::now()))
+                    }
                     Some(urgent) = urgent_rx.recv() => urgent,
-                    Some(command) = cmd_rx.recv(), if may_send => {
+                    Some(command) = cmd_rx.recv(), if takes_bulk => {
                         // Its Open may have been queued a moment ago and has to
                         // leave first, so look at the urgent queue once more.
                         held = Some(command);
@@ -1278,31 +1341,55 @@ where
                     () = writer_wake.notified() => continue,
                 }
             };
-            let message = match command {
+            let frames = match command {
                 Command::Frame(frame) => {
-                    if frame.kind == FrameKind::Data {
-                        let mut flow = writer_flow.lock().expect("flow lock");
-                        flow.sent(frame.payload.len(), Instant::now());
+                    let urgent = !matches!(frame.kind, FrameKind::Data | FrameKind::Close);
+                    match &mut mould {
+                        Some(mould) => mould.offer(frame, urgent, now),
+                        None => vec![frame],
                     }
-                    // Every frame after the handshake is sealed with the end-to-end key,
-                    // so Cloudflare and the network path see only ciphertext.
-                    let Ok(bytes) = sealer.seal(&frame) else {
-                        continue;
-                    };
-                    writer_pulse.mark(&writer_pulse.traffic);
-                    Message::Binary(bytes.into())
                 }
+                Command::Frames(frames) => frames,
                 Command::Ping => {
                     writer_pulse.mark(&writer_pulse.asked);
-                    Message::Ping(Default::default())
+                    let ping = sink.send(Message::Ping(Default::default()));
+                    writer_pulse.mark(&writer_pulse.writing);
+                    let sent = tokio::time::timeout(CONNECT_TIMEOUT, ping).await;
+                    writer_pulse.writing.store(0, Ordering::Relaxed);
+                    if !matches!(sent, Ok(Ok(()))) {
+                        break;
+                    }
+                    continue;
                 }
                 Command::Shutdown => {
                     let _ = sink.close().await;
                     break;
                 }
             };
+            if frames.is_empty() {
+                continue;
+            }
+            // Frames that leave together go in one piece: the sizes of the single ones
+            // do not show.
+            let send = async {
+                for frame in &frames {
+                    let bytes = mould::flow_len(frame);
+                    if bytes > 0 {
+                        let mut flow = writer_flow.lock().expect("flow lock");
+                        flow.sent(bytes, Instant::now());
+                    }
+                    // Every frame after the handshake is sealed with the end-to-end key,
+                    // so Cloudflare and the network path see only ciphertext.
+                    let Ok(bytes) = sealer.seal(frame) else {
+                        continue;
+                    };
+                    sink.feed(Message::Binary(bytes.into())).await?;
+                }
+                sink.flush().await
+            };
+            writer_pulse.mark(&writer_pulse.traffic);
             writer_pulse.mark(&writer_pulse.writing);
-            let sent = tokio::time::timeout(CONNECT_TIMEOUT, sink.send(message)).await;
+            let sent = tokio::time::timeout(CONNECT_TIMEOUT, send).await;
             writer_pulse.writing.store(0, Ordering::Relaxed);
             if !matches!(sent, Ok(Ok(()))) {
                 break;
@@ -1337,15 +1424,20 @@ where
                 break;
             };
             counters.frames_received.fetch_add(1, Ordering::Relaxed);
+            // Filling is no traffic of the user.
+            let (payload, filling) = match frame.kind {
+                FrameKind::Pad => (0, frame.payload.len()),
+                _ => (frame.payload.len(), 0),
+            };
             counters
                 .received_bytes
-                .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+                .fetch_add(payload as u64, Ordering::Relaxed);
             counters
                 .payload_bytes
-                .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+                .fetch_add(payload as u64, Ordering::Relaxed);
             counters
                 .padding_bytes
-                .fetch_add(frame.padding.len() as u64, Ordering::Relaxed);
+                .fetch_add((filling + frame.padding.len()) as u64, Ordering::Relaxed);
             match frame.kind {
                 FrameKind::OpenOk => {
                     if let Some(waiter) = open_waiters
@@ -1411,7 +1503,21 @@ where
                         let _ = waiter.send(frame.payload);
                     }
                 }
-                FrameKind::Pad => {}
+                FrameKind::Pad => match mould::word(&frame) {
+                    Some(Word::Level(level)) => {
+                        reader_shape.level.store(level, Ordering::Release);
+                        wake.notify_one();
+                    }
+                    Some(Word::Switch(_)) => {}
+                    None => {
+                        if let Some(report) = receiver.arrived(mould::flow_len(&frame))
+                            && early_data
+                        {
+                            report_due.store(report, Ordering::Relaxed);
+                            wake.notify_one();
+                        }
+                    }
+                },
                 _ => {}
             }
         }
@@ -1435,6 +1541,7 @@ where
         tls,
         link,
         pulse,
+        shape,
     })
 }
 
@@ -1939,6 +2046,7 @@ mod tests {
             server_url: format!("ws://{addr}/tunnel"),
             token: "local".into(),
             auto_start: false,
+            shape: false,
             kill_switch: false,
             ..crate::config::Config::default()
         });
