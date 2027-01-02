@@ -468,8 +468,17 @@ async fn a_small_page_and_a_larger_one_look_alike() {
             got += chunk.len();
         }
         assert_eq!(got, usize::from(kilobytes) * 1024);
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        amounts.push(seen.load(Ordering::Relaxed) - before);
+        // Until the wave is over; a busy machine takes longer for the same amount.
+        let wave = async {
+            let mut last = 0;
+            while last != seen.load(Ordering::Relaxed) {
+                last = seen.load(Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+            }
+            last - before
+        };
+        let amount = tokio::time::timeout(Duration::from_secs(60), wave).await;
+        amounts.push(amount.expect("the wave never ends"));
         assert!(tunnel.stats().received_bytes < got as u64 + 2_000);
     }
     let [small, large] = amounts[..] else {
